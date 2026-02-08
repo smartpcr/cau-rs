@@ -1,0 +1,61 @@
+[workspace]
+resolver = "2"
+members = [
+    "proto",
+    "shared",
+    "agent",
+    "client",
+    "macros",
+]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+
+[workspace.dependencies]
+# gRPC / protobuf
+tonic = "0.12"
+tonic-build = "0.12"
+prost = "0.13"
+prost-types = "0.13"
+
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+async-trait = "0.1"
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
+# Error handling
+thiserror = "2"
+anyhow = "1"
+
+# Logging
+log = "0.4"
+env_logger = "0.11"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+# CLI
+clap = { version = "4", features = ["derive"] }
+
+# Crypto / TLS
+rustls = "0.23"
+rustls-pemfile = "2"
+tokio-rustls = "0.26"
+tonic-rustls = "0.12"
+
+# Utilities
+uuid = { version = "1", features = ["v4"] }
+glob-match = "0.2"
+
+# Windows service (only on Windows)
+windows-service = "0.7"
+
+# Internal crates
+win-rpc-proto = { path = "proto" }
+win-rpc-shared = { path = "shared" }
+win-rpc-macros = { path = "macros" }

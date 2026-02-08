@@ -1,0 +1,13 @@
+[package]
+name = "win-rpc-macros"
+edition.workspace = true
+version.workspace = true
+description = "Procedural macros for win-rpc handler registration"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+syn = { version = "2", features = ["full", "parsing", "extra-traits"] }
+quote = "1"
+proc-macro2 = "1"

@@ -1,0 +1,36 @@
+[package]
+name = "cluster-aware-updater"
+version = "0.3.0"
+edition = "2021"
+description = "Cluster-Aware Updating reimplementation in Rust with parallel batching, canary support, and gRPC agent remoting"
+
+# Must be built on Windows (uses Win32 FFI for ClusAPI)
+# Requires: Failover Clustering feature installed on build host
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"
+thiserror = "2"
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+env_logger = "0.11"
+tokio = { version = "1", features = ["rt-multi-thread"] }
+
+# win-rpc client for remote operations
+win-rpc-client = { path = "../win-rpc/client" }
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.61"
+features = [
+    # ClusAPI — drain, resume, enumerate, node state
+    "Win32_Networking_Clustering",
+    # BOOL, ERROR_SUCCESS, ERROR_NO_MORE_ITEMS, GetLastError, PWSTR, PCWSTR
+    "Win32_Foundation",
+]
+
+[profile.release]
+opt-level = "z"   # optimize for binary size
+lto = true
+strip = true

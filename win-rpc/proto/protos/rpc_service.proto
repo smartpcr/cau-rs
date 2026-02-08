@@ -1,0 +1,55 @@
+syntax = "proto3";
+
+package win_rpc;
+
+import "types.proto";
+
+// Generic remote function invocation service.
+service NodeRpc {
+    // Invoke a registered function by name and return a single result.
+    rpc Call(RpcRequest) returns (RpcResponse);
+
+    // Invoke a registered function that yields a stream of results.
+    rpc CallStream(RpcRequest) returns (stream RpcStreamChunk);
+
+    // Enumerate all registered functions on this agent.
+    rpc ListFunctions(ListFunctionsRequest) returns (ListFunctionsResponse);
+}
+
+message RpcRequest {
+    string           request_id     = 1;  // Idempotency / correlation ID (UUID)
+    string           function_name  = 2;  // Dotted name, e.g. "wua.scan_updates"
+    repeated TypedValue arguments   = 3;  // Positional arguments
+    CallerIdentity   caller         = 4;  // Caller identity (may be overridden by server from TLS)
+    uint32           timeout_ms     = 5;  // Per-call timeout in milliseconds (0 = default)
+}
+
+message RpcResponse {
+    string           request_id  = 1;
+    bool             success     = 2;
+    TypedValue       result      = 3;  // Present when success == true
+    RpcErrorDetail   error       = 4;  // Present when success == false
+    uint64           duration_us = 5;  // Server-side execution time in microseconds
+}
+
+message RpcStreamChunk {
+    string           request_id  = 1;
+    uint32           sequence    = 2;  // 0-based chunk index
+    TypedValue       data        = 3;  // Chunk payload
+    bool             is_final    = 4;  // True on the last chunk
+    RpcErrorDetail   error       = 5;  // Non-nil if the stream terminated with an error
+}
+
+message ListFunctionsRequest {
+    string pattern = 1;  // Optional glob filter (e.g. "wua.*"). Empty = list all.
+}
+
+message ListFunctionsResponse {
+    repeated FunctionInfo functions = 1;
+}
+
+message FunctionInfo {
+    string name        = 1;  // Fully-qualified function name
+    string description = 2;  // Human-readable description
+    bool   streaming   = 3;  // Whether this function supports CallStream
+}

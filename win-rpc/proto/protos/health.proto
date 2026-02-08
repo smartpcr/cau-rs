@@ -1,0 +1,34 @@
+syntax = "proto3";
+
+package win_rpc;
+
+// Health-check service for node liveness and status reporting.
+service NodeHealth {
+    // Lightweight liveness check.
+    rpc Ping(PingRequest) returns (PingResponse);
+
+    // Detailed status report (uptime, registered functions, resource usage).
+    rpc GetStatus(StatusRequest) returns (NodeStatus);
+}
+
+message PingRequest {
+    string nonce = 1;  // Optional echo value for round-trip verification
+}
+
+message PingResponse {
+    string nonce       = 1;  // Echoed back from request
+    string agent_version = 2;
+    uint64 uptime_secs = 3;
+}
+
+message StatusRequest {}
+
+message NodeStatus {
+    string hostname        = 1;
+    string agent_version   = 2;
+    uint64 uptime_secs     = 3;
+    uint32 function_count  = 4;  // Number of registered RPC functions
+    uint64 calls_served    = 5;  // Total calls handled since start
+    uint64 memory_bytes    = 6;  // Current process memory usage
+    repeated string registered_functions = 7;
+}

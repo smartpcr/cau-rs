@@ -1,0 +1,29 @@
+syntax = "proto3";
+
+package win_rpc;
+
+// A dynamically-typed value that can carry JSON, primitives, or raw bytes.
+message TypedValue {
+    oneof value {
+        string json_value    = 1;  // JSON-serialized Rust struct
+        string string_value  = 2;  // Plain string
+        int64  int_value     = 3;  // Integer
+        bool   bool_value    = 4;  // Boolean
+        bytes  raw_bytes     = 5;  // Opaque binary payload
+        double float_value   = 6;  // Floating-point
+    }
+}
+
+// Identity of the caller making the RPC request.
+message CallerIdentity {
+    string principal = 1;   // e.g. "DOMAIN\\user" or certificate CN
+    string source_ip = 2;   // Peer IP address (filled by server)
+}
+
+// Structured error detail returned inside RpcResponse.
+message RpcErrorDetail {
+    int32  code    = 1;   // Application-level error code
+    string message = 2;   // Human-readable error message
+    string kind    = 3;   // Error kind: "not_found", "invalid_args", "internal", "timeout", "unauthorized"
+    map<string, string> metadata = 4;  // Optional structured metadata
+}

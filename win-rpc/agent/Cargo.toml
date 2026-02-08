@@ -1,0 +1,46 @@
+[package]
+name = "win-rpc-agent"
+edition.workspace = true
+version.workspace = true
+description = "Win-RPC agent daemon / Windows service"
+
+[[bin]]
+name = "win-rpc-agent"
+path = "src/main.rs"
+
+[dependencies]
+win-rpc-proto = { workspace = true }
+win-rpc-shared = { workspace = true }
+tonic = { workspace = true }
+prost = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+clap = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+uuid = { workspace = true }
+glob-match = { workspace = true }
+async-trait = { workspace = true }
+anyhow = { workspace = true }
+
+windows-service = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.61"
+features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Variant",
+    "Win32_System_EventLog",
+    "Win32_System_Shutdown",
+    "Win32_System_Wmi",
+    "Win32_Security",
+    "Win32_System_Threading",
+]
+
+[features]
+default = []
+windows-svc = ["dep:windows-service"]

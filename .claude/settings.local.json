@@ -1,0 +1,19 @@
+{
+  "permissions": {
+    "allow": [
+      "WebSearch",
+      "Bash(cargo check:*)",
+      "Bash(cargo test:*)",
+      "Bash(apt-get install:*)",
+      "Bash(sudo apt-get install:*)",
+      "Bash(PROTOC=/tmp/protoc/bin/protoc cargo check:*)",
+      "Bash(chmod:*)",
+      "Bash(/home/xiaodoli/.local/bin/protoc:*)",
+      "Bash(curl:*)",
+      "Bash(python3 -c \"import zipfile; zipfile.ZipFile\\(''/tmp/protoc.zip''\\).extractall\\(''/home/xiaodoli/.local''\\)\")",
+      "Bash(PROTOC=/tmp/protoc/bin/protoc cargo test:*)",
+      "Bash(export PATH=\"/home/xiaodoli/.local/bin:$PATH\")",
+      "Bash(cargo tree:*)"
+    ]
+  }
+}

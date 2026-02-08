@@ -1,0 +1,13 @@
+[package]
+name = "win-rpc-proto"
+edition.workspace = true
+version.workspace = true
+description = "Protobuf-generated types and service stubs for win-rpc"
+
+[dependencies]
+tonic = { workspace = true }
+prost = { workspace = true }
+prost-types = { workspace = true }
+
+[build-dependencies]
+tonic-build = { workspace = true }
