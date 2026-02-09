@@ -349,6 +349,8 @@ mod tests {
             attempts: 1,
             os_version_before: Some("10.0.20348".into()),
             os_version_after: if succeeded { Some("10.0.20349".into()) } else { None },
+            error_category: None,
+            remediation: None,
         }
     }
 

@@ -26,7 +26,9 @@ mod clusapi;
 mod cluster;
 mod cluster_state;
 mod error;
+mod error_classifier;
 mod lock;
+mod os_upgrade;
 mod orchestrator;
 mod remote;
 mod rpc;
@@ -77,6 +79,12 @@ fn main() -> Result<()> {
     );
     if let Some(ref order) = cli.node_order {
         info!("  Node order: {}", order.join(", "));
+    }
+    if let Some(ref iso) = cli.upgrade_iso {
+        info!(
+            "  Rolling OS upgrade mode — ISO: {} | Timeout: {}m",
+            iso, cli.upgrade_timeout
+        );
     }
 
     // Create a tokio runtime for the async RPC client.

@@ -1,3 +1,4 @@
+use crate::error_classifier::ErrorCategory;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -75,6 +76,10 @@ pub struct NodeUpdateResult {
     pub os_version_before: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub os_version_after: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_category: Option<ErrorCategory>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -169,4 +174,124 @@ pub struct StopServiceResult {
 pub struct RebootArgs {
     pub delay_secs: u32,
     pub reason: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ScriptArgs {
+    pub path: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default = "default_script_timeout")]
+    pub timeout_secs: u64,
+}
+
+fn default_script_timeout() -> u64 {
+    300
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ScriptResult {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+}
+
+// ---- Rolling OS upgrade types ----
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RollingUpgradeArgs {
+    pub iso_path: String,
+    #[serde(default)]
+    pub extra_setup_args: Vec<String>,
+    #[serde(default = "default_upgrade_timeout")]
+    pub timeout_secs: u64,
+}
+
+fn default_upgrade_timeout() -> u64 {
+    7200
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RollingUpgradeResult {
+    pub started: bool,
+    pub exit_code: Option<i32>,
+    pub drive_letter: Option<String>,
+    pub message: String,
+}
+
+// ---- Cluster admin types ----
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ClusterFunctionalLevelArgs {}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ClusterFunctionalLevelResult {
+    pub success: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct UpdateStoragePoolArgs {}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct UpdateStoragePoolResult {
+    pub success: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct VhdxBootCheckArgs {}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct VhdxBootCheckResult {
+    pub is_vhdx_boot: bool,
+    pub boot_disk_info: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SuspendBitlockerArgs {
+    #[serde(default = "default_mount_point")]
+    pub mount_point: String,
+    #[serde(default = "default_reboot_count")]
+    pub reboot_count: u32,
+}
+
+fn default_mount_point() -> String {
+    "C:".into()
+}
+
+fn default_reboot_count() -> u32 {
+    1
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SuspendBitlockerResult {
+    pub suspended: bool,
+    pub message: String,
+}
+
+// ---- Firewall configuration types ----
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ConfigureFirewallArgs {
+    #[serde(default = "default_firewall_rule_name")]
+    pub rule_name: String,
+    #[serde(default = "default_firewall_port")]
+    pub port: u16,
+}
+
+fn default_firewall_rule_name() -> String {
+    "WinRPC Agent".into()
+}
+
+fn default_firewall_port() -> u16 {
+    50051
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ConfigureFirewallResult {
+    pub success: bool,
+    pub already_existed: bool,
+    pub message: String,
 }

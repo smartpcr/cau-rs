@@ -1,12 +1,16 @@
-//! Agent-side RPC handlers for WUA, health, storage, reboot, and boot-time operations.
+//! Agent-side RPC handlers for WUA, health, storage, reboot, boot-time, upgrade, and firewall operations.
 
 mod boot_time;
+mod cluster_admin;
 #[cfg(windows)]
 mod com_helper;
+mod firewall;
 mod health;
 mod maintenance;
 mod os_version;
 mod reboot;
+mod rolling_upgrade;
+mod script_runner;
 mod stop_service;
 mod storage;
 pub mod types;
@@ -45,5 +49,44 @@ pub async fn register_all_handlers(registry: &FunctionRegistry) {
         .await;
     registry
         .register("system.stop_service", stop_service::StopServiceHandler)
+        .await;
+    registry
+        .register("system.run_script", script_runner::RunScriptHandler)
+        .await;
+    registry
+        .register(
+            "system.rolling_upgrade",
+            rolling_upgrade::RollingUpgradeHandler,
+        )
+        .await;
+    registry
+        .register(
+            "system.set_cluster_functional_level",
+            cluster_admin::SetClusterFunctionalLevelHandler,
+        )
+        .await;
+    registry
+        .register(
+            "system.update_storage_pool",
+            cluster_admin::UpdateStoragePoolHandler,
+        )
+        .await;
+    registry
+        .register(
+            "system.detect_vhdx_boot",
+            cluster_admin::DetectVhdxBootHandler,
+        )
+        .await;
+    registry
+        .register(
+            "system.suspend_bitlocker",
+            cluster_admin::SuspendBitlockerHandler,
+        )
+        .await;
+    registry
+        .register(
+            "system.configure_firewall",
+            firewall::ConfigureFirewallHandler,
+        )
         .await;
 }

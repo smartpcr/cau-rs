@@ -2,7 +2,9 @@ use crate::cli::Cli;
 use crate::cluster::ClusterOps;
 use crate::cluster_state::{self, ClusterSnapshot};
 use crate::error::CauError;
+use crate::error_classifier::{self, ErrorCategory};
 use crate::lock::RunLock;
+use crate::os_upgrade;
 use crate::remote::RemoteNodeOps;
 use crate::rpc::BlockingRpcClient;
 use crate::state::{self, is_past_maintenance_window, NodeStatus, RunPhase, RunState};
@@ -64,6 +66,29 @@ impl CauOrchestrator {
         );
         if total_nodes == 0 {
             bail!("No online nodes found in cluster '{}'", self.cli.cluster);
+        }
+
+        // ---- Pre-flight: Agent reachability check ----
+        if !self.cli.skip_reachability_check {
+            info!("[Pre-flight] Pinging win-rpc agents on {} node(s)...", all_nodes.len());
+            let unreachable = preflight_reachability_check(&all_nodes, &self.rpc);
+            if !unreachable.is_empty() {
+                error!(
+                    "[Pre-flight] {} node(s) unreachable: {} — \
+                     check that the win-rpc agent is running and firewall port {} is open",
+                    unreachable.len(),
+                    unreachable.join(", "),
+                    self.cli.rpc_port,
+                );
+                bail!(
+                    "Pre-flight failed: {} of {} node(s) unreachable ({}). \
+                     Use --skip-reachability-check to bypass.",
+                    unreachable.len(),
+                    total_nodes,
+                    unreachable.join(", "),
+                );
+            }
+            info!("[Pre-flight] All {} node(s) reachable via agent ping", all_nodes.len());
         }
 
         let all_results: Arc<Mutex<Vec<NodeUpdateResult>>> = Arc::new(Mutex::new(Vec::new()));
@@ -165,6 +190,14 @@ impl CauOrchestrator {
             warn!("[State] Failed to save initial state: {:#}", e);
         }
 
+        let is_upgrade_mode = self.cli.upgrade_iso.is_some();
+        if is_upgrade_mode {
+            info!(
+                "[Plan] Rolling OS upgrade mode — ISO: {}",
+                self.cli.upgrade_iso.as_deref().unwrap()
+            );
+        }
+
         // ---- Single-node fast path ----
         if total_nodes == 1 {
             info!("[Plan] Single-node cluster detected — using simplified update path");
@@ -176,8 +209,8 @@ impl CauOrchestrator {
 
             let node = all_nodes[0].clone();
 
-            // Pre-flight applicability check for single-node path too.
-            if !self.cli.skip_applicability_check {
+            // Pre-flight applicability check for single-node path too (skip in upgrade mode).
+            if !is_upgrade_mode && !self.cli.skip_applicability_check {
                 info!("[Pre-flight] Scanning '{}' for available updates...", node);
                 let wua = WuaUpdater::new(&node, &self.cli.wua_query, self.rpc.clone());
                 match wua.scan() {
@@ -208,6 +241,13 @@ impl CauOrchestrator {
 
             let result = self.update_single_node(&node)?;
             all_results.lock().unwrap().push(result);
+
+            // Post-upgrade cluster steps for single-node (if in upgrade mode).
+            if is_upgrade_mode {
+                let remote = RemoteNodeOps::new(self.rpc.clone());
+                let _ = os_upgrade::post_upgrade_cluster_steps(&remote, &node);
+            }
+
             return self.build_report(start_time, start_instant, total_nodes, all_results);
         }
 
@@ -253,8 +293,8 @@ impl CauOrchestrator {
             }
         }
 
-        // ---- Step 4.5: Pre-flight update applicability check ----
-        if !self.cli.skip_applicability_check {
+        // ---- Step 4.5: Pre-flight update applicability check (skip in upgrade mode) ----
+        if !is_upgrade_mode && !self.cli.skip_applicability_check {
             let probe_node = all_nodes.first().cloned().unwrap_or_default();
             info!(
                 "[Pre-flight] Scanning '{}' for available updates...",
@@ -472,6 +512,25 @@ impl CauOrchestrator {
             }
         }
 
+        // ---- Post-fleet: Rolling OS upgrade cluster steps ----
+        if is_upgrade_mode {
+            // After all nodes upgraded: update cluster functional level and storage pool.
+            let target = all_results
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|r| r.update_succeeded && r.reboot_succeeded)
+                .map(|r| r.node_name.clone());
+            if let Some(ref target_node) = target {
+                let remote = RemoteNodeOps::new(self.rpc.clone());
+                let _ = os_upgrade::post_upgrade_cluster_steps(&remote, target_node);
+            } else {
+                warn!(
+                    "[Post-Upgrade] No successfully upgraded node available for cluster admin steps"
+                );
+            }
+        }
+
         // ---- Mark run complete and archive state ----
         run_state.phase = RunPhase::Complete;
         if let Err(e) = run_state.save(&state_path) {
@@ -497,6 +556,11 @@ impl CauOrchestrator {
         let storage_wait = Duration::from_secs(self.cli.storage_wait_timeout);
         let max_retries = self.cli.max_retries;
         let force_drain = self.cli.force_drain;
+        let pre_update_script = self.cli.pre_update_script.clone();
+        let post_update_script = self.cli.post_update_script.clone();
+        let pre_reboot_script = self.cli.pre_reboot_script.clone();
+        let upgrade_iso = self.cli.upgrade_iso.clone();
+        let upgrade_timeout = Duration::from_secs(self.cli.upgrade_timeout * 60);
         let rpc = self.rpc.clone();
 
         // ==== Phase 0: Storage maintenance mode validation ====
@@ -547,20 +611,25 @@ impl CauOrchestrator {
                 );
                 return Ok(nodes
                     .iter()
-                    .map(|n| NodeUpdateResult {
-                        node_name: n.clone(),
-                        drain_succeeded: false,
-                        update_succeeded: false,
-                        reboot_succeeded: false,
-                        resume_succeeded: false,
-                        updates: vec![],
-                        error: Some(
-                            "Batch aborted: S2D maintenance validation failed".into(),
-                        ),
-                        duration_secs: 0.0,
-                        attempts: 0,
-                        os_version_before: None,
-                        os_version_after: None,
+                    .map(|n| {
+                        let err_msg = "Batch aborted: S2D maintenance validation failed";
+                        let cat = ErrorCategory::MaintenanceUnsafe;
+                        let rem = error_classifier::remediation(&cat).to_string();
+                        NodeUpdateResult {
+                            node_name: n.clone(),
+                            drain_succeeded: false,
+                            update_succeeded: false,
+                            reboot_succeeded: false,
+                            resume_succeeded: false,
+                            updates: vec![],
+                            error: Some(err_msg.into()),
+                            duration_secs: 0.0,
+                            attempts: 0,
+                            os_version_before: None,
+                            os_version_after: None,
+                            error_category: Some(cat),
+                            remediation: Some(rem),
+                        }
                     })
                     .collect());
             }
@@ -629,6 +698,13 @@ impl CauOrchestrator {
                         .find(|(name, _)| name == n)
                         .map(|(_, r)| r.is_ok())
                         .unwrap_or(false);
+                    let err_msg: String = if drained {
+                        "Batch aborted: another node failed to drain".into()
+                    } else {
+                        "Drain failed".into()
+                    };
+                    let cat = classify_error(&err_msg, "drain", n);
+                    let rem = error_classifier::remediation(&cat).to_string();
                     NodeUpdateResult {
                         node_name: n.clone(),
                         drain_succeeded: drained,
@@ -636,15 +712,13 @@ impl CauOrchestrator {
                         reboot_succeeded: false,
                         resume_succeeded: false,
                         updates: vec![],
-                        error: Some(if drained {
-                            "Batch aborted: another node failed to drain".into()
-                        } else {
-                            "Drain failed".into()
-                        }),
+                        error: Some(err_msg),
                         duration_secs: 0.0,
                         attempts: 1,
                         os_version_before: None,
                         os_version_after: None,
+                        error_category: Some(cat),
+                        remediation: Some(rem),
                     }
                 })
                 .collect());
@@ -684,14 +758,99 @@ impl CauOrchestrator {
             results.into_iter().filter_map(|(n, v)| v.map(|v| (n, v))).collect()
         };
 
-        // ==== Phase 2: Install updates with retry ====
-        info!(
-            "[Batch] Phase 2: Installing updates on {} node(s) (max {} attempts)...",
-            nodes.len(),
-            max_retries
-        );
-        let update_results: Vec<(String, Vec<UpdateInstallResult>, u32)> =
-            parallel_map(nodes, {
+        // ==== Phase 1.9: Pre-update script hook ====
+        if let Some(ref script) = pre_update_script {
+            info!(
+                "[Batch] Phase 1.9: Running pre-update script on {} node(s)...",
+                nodes.len()
+            );
+            let hook_results: Vec<(String, Result<()>)> =
+                parallel_map(nodes, {
+                    let rpc = rpc.clone();
+                    let script = script.clone();
+                    let cluster = cluster_name.clone();
+                    move |node| {
+                        let remote = RemoteNodeOps::new(rpc.clone());
+                        let result = run_hook(&remote, &node, &script, "pre-update", &cluster);
+                        (node, result)
+                    }
+                });
+            for (node, result) in &hook_results {
+                if let Err(e) = result {
+                    error!(
+                        "[Hook] Pre-update script failed on '{}': {:#}",
+                        node, e
+                    );
+                }
+            }
+        }
+
+        // ==== Phase 2+3: Install + Reboot (WUA or Rolling OS Upgrade) ====
+        let update_results: Vec<(String, Vec<UpdateInstallResult>, u32)>;
+        let reboot_results: HashMap<String, bool>;
+
+        if let Some(ref iso_path) = upgrade_iso {
+            // ---- Rolling OS Upgrade path ----
+            info!(
+                "[Batch] Phase 2: Rolling OS upgrade on {} node(s) (ISO: {})...",
+                nodes.len(),
+                iso_path
+            );
+            let upgrade_results: Vec<(String, bool, bool)> = parallel_map(nodes, {
+                let rpc = rpc.clone();
+                let iso = iso_path.clone();
+                let timeout = upgrade_timeout;
+                move |node| {
+                    let remote = RemoteNodeOps::new(rpc.clone());
+                    let (upgrade_ok, reboot_ok) =
+                        os_upgrade::upgrade_node(&remote, &node, &iso, timeout);
+                    (node, upgrade_ok, reboot_ok)
+                }
+            });
+
+            // Convert upgrade results to the same types used by WUA path.
+            update_results = upgrade_results
+                .iter()
+                .map(|(node, ok, _)| {
+                    let result = if *ok {
+                        UpdateInstallResult {
+                            kb_id: "OS-UPGRADE".into(),
+                            title: "Rolling OS upgrade via setup.exe".into(),
+                            result_code: UpdateResultCode::Succeeded,
+                            hresult: 0,
+                            reboot_required: true,
+                        }
+                    } else {
+                        UpdateInstallResult {
+                            kb_id: "OS-UPGRADE".into(),
+                            title: "Rolling OS upgrade via setup.exe".into(),
+                            result_code: UpdateResultCode::Failed,
+                            hresult: -1,
+                            reboot_required: true,
+                        }
+                    };
+                    (node.clone(), vec![result], 1u32)
+                })
+                .collect();
+            reboot_results = upgrade_results
+                .into_iter()
+                .map(|(node, _, reboot_ok)| (node, reboot_ok))
+                .collect();
+
+            // Stabilization after upgrade (use configured stabilization time).
+            info!(
+                "[Batch] Phase 3.5: Post-upgrade stabilization ({:.0}s)...",
+                stabilization.as_secs_f64()
+            );
+            thread::sleep(stabilization);
+        } else {
+            // ---- WUA patching path (original flow) ----
+            info!(
+                "[Batch] Phase 2: Installing updates on {} node(s) (max {} attempts)...",
+                nodes.len(),
+                max_retries
+            );
+            update_results = parallel_map(nodes, {
                 let q = query.clone();
                 let rpc = rpc.clone();
                 move |node| {
@@ -739,51 +898,124 @@ impl CauOrchestrator {
                 }
             });
 
+            // ==== Phase 2.5: Post-update script hook ====
+            if let Some(ref script) = post_update_script {
+                info!(
+                    "[Batch] Phase 2.5: Running post-update script on {} node(s)...",
+                    nodes.len()
+                );
+                let hook_results: Vec<(String, Result<()>)> =
+                    parallel_map(nodes, {
+                        let rpc = rpc.clone();
+                        let script = script.clone();
+                        let cluster = cluster_name.clone();
+                        move |node| {
+                            let remote = RemoteNodeOps::new(rpc.clone());
+                            let result =
+                                run_hook(&remote, &node, &script, "post-update", &cluster);
+                            (node, result)
+                        }
+                    });
+                for (node, result) in &hook_results {
+                    if let Err(e) = result {
+                        error!(
+                            "[Hook] Post-update script failed on '{}': {:#}",
+                            node, e
+                        );
+                    }
+                }
+            }
+
+            // ==== Phase 2.8: Pre-reboot script hook ====
+            let any_reboot = update_results
+                .iter()
+                .any(|(_, updates, _)| updates.iter().any(|u| u.reboot_required));
+
+            if any_reboot {
+                if let Some(ref script) = pre_reboot_script {
+                    info!(
+                        "[Batch] Phase 2.8: Running pre-reboot script on node(s) needing reboot..."
+                    );
+                    let needs_reboot: Vec<String> = update_results
+                        .iter()
+                        .filter(|(_, updates, _)| updates.iter().any(|u| u.reboot_required))
+                        .map(|(n, _, _)| n.clone())
+                        .collect();
+                    let hook_results: Vec<(String, Result<()>)> =
+                        parallel_map(&needs_reboot, {
+                            let rpc = rpc.clone();
+                            let script = script.clone();
+                            let cluster = cluster_name.clone();
+                            move |node| {
+                                let remote = RemoteNodeOps::new(rpc.clone());
+                                let result =
+                                    run_hook(&remote, &node, &script, "pre-reboot", &cluster);
+                                (node, result)
+                            }
+                        });
+                    for (node, result) in &hook_results {
+                        if let Err(e) = result {
+                            error!(
+                                "[Hook] Pre-reboot script failed on '{}': {:#}",
+                                node, e
+                            );
+                        }
+                    }
+                }
+            }
+
+            // ==== Phase 2.9: Suspend Bitlocker for VHDX boot nodes ====
+            if any_reboot {
+                let needs_reboot: Vec<String> = update_results
+                    .iter()
+                    .filter(|(_, updates, _)| updates.iter().any(|u| u.reboot_required))
+                    .map(|(n, _, _)| n.clone())
+                    .collect();
+                suspend_bitlocker_for_vhdx_nodes(&needs_reboot, &rpc);
+            }
+
+            // ==== Phase 3: Parallel reboot ====
+            reboot_results = if any_reboot {
+                info!("[Batch] Phase 3: Rebooting node(s)...");
+                let results: Vec<(String, bool)> = parallel_map(nodes, {
+                    let um = update_results
+                        .iter()
+                        .map(|(n, r, _)| (n.clone(), r.iter().any(|u| u.reboot_required)))
+                        .collect::<HashMap<String, bool>>();
+                    let rpc = rpc.clone();
+                    move |node| {
+                        let needs = um.get(&node).copied().unwrap_or(false);
+                        if needs {
+                            let remote = RemoteNodeOps::new(rpc.clone());
+                            let ok = remote
+                                .reboot_and_wait(&node, reboot_timeout)
+                                .unwrap_or(false);
+                            (node, ok)
+                        } else {
+                            info!("[Reboot] '{}' — no reboot needed", node);
+                            (node, true)
+                        }
+                    }
+                });
+                results.into_iter().collect()
+            } else {
+                info!("[Batch] No reboots needed");
+                nodes.iter().map(|n| (n.clone(), true)).collect()
+            };
+
+            // ==== Phase 3.5: Post-reboot stabilization ====
+            info!(
+                "[Batch] Phase 3.5: Stabilization ({:.0}s)...",
+                stabilization.as_secs_f64()
+            );
+            thread::sleep(stabilization);
+        }
+
         // Index update results for quick lookup
         let update_map: HashMap<&str, (&Vec<UpdateInstallResult>, u32)> = update_results
             .iter()
             .map(|(n, r, a)| (n.as_str(), (r, *a)))
             .collect();
-
-        // ==== Phase 3: Parallel reboot ====
-        let any_reboot = update_results
-            .iter()
-            .any(|(_, updates, _)| updates.iter().any(|u| u.reboot_required));
-
-        let reboot_results: HashMap<String, bool> = if any_reboot {
-            info!("[Batch] Phase 3: Rebooting node(s)...");
-            let results: Vec<(String, bool)> = parallel_map(nodes, {
-                let um = update_results
-                    .iter()
-                    .map(|(n, r, _)| (n.clone(), r.iter().any(|u| u.reboot_required)))
-                    .collect::<HashMap<String, bool>>();
-                let rpc = rpc.clone();
-                move |node| {
-                    let needs = um.get(&node).copied().unwrap_or(false);
-                    if needs {
-                        let remote = RemoteNodeOps::new(rpc.clone());
-                        let ok = remote
-                            .reboot_and_wait(&node, reboot_timeout)
-                            .unwrap_or(false);
-                        (node, ok)
-                    } else {
-                        info!("[Reboot] '{}' — no reboot needed", node);
-                        (node, true)
-                    }
-                }
-            });
-            results.into_iter().collect()
-        } else {
-            info!("[Batch] No reboots needed");
-            nodes.iter().map(|n| (n.clone(), true)).collect()
-        };
-
-        // ==== Phase 3.5: Post-reboot stabilization ====
-        info!(
-            "[Batch] Phase 3.5: Stabilization ({:.0}s)...",
-            stabilization.as_secs_f64()
-        );
-        thread::sleep(stabilization);
 
         // ==== Phase 3.8: Post-update OS version validation ====
         let post_versions: HashMap<String, String> = {
@@ -865,19 +1097,52 @@ impl CauOrchestrator {
 
                 let update_ok =
                     updates.is_empty() || updates.iter().all(|u| u.result_code.is_success());
+                let reboot_ok = *reboot_results.get(node).unwrap_or(&true);
+                let resume_ok = *resume_map.get(node.as_str()).unwrap_or(&false);
+
+                // Classify errors if any phase failed
+                let (error, error_category, remediation) = if !update_ok {
+                    let failed_hr = updates
+                        .iter()
+                        .find(|u| matches!(u.result_code, UpdateResultCode::Failed))
+                        .map(|u| u.hresult);
+                    let msg = format!("Update installation failed on '{}'", node);
+                    let ctx = error_classifier::ErrorContext {
+                        phase: "install",
+                        node,
+                        hresult: failed_hr,
+                    };
+                    let cat = error_classifier::classify(&msg, &ctx);
+                    let rem = error_classifier::remediation(&cat).to_string();
+                    (Some(msg), Some(cat), Some(rem))
+                } else if !reboot_ok {
+                    let msg = format!("Node '{}' did not return after reboot", node);
+                    let cat = ErrorCategory::RebootHang;
+                    let rem = error_classifier::remediation(&cat).to_string();
+                    (Some(msg), Some(cat), Some(rem))
+                } else if !resume_ok {
+                    let msg = format!("Failed to resume node '{}'", node);
+                    let cat = classify_error(&msg, "resume", node);
+                    let rem = error_classifier::remediation(&cat).to_string();
+                    (Some(msg), Some(cat), Some(rem))
+                } else {
+                    (None, None, None)
+                };
 
                 NodeUpdateResult {
                     node_name: node.clone(),
                     drain_succeeded: true,
                     update_succeeded: update_ok,
-                    reboot_succeeded: *reboot_results.get(node).unwrap_or(&true),
-                    resume_succeeded: *resume_map.get(node.as_str()).unwrap_or(&false),
+                    reboot_succeeded: reboot_ok,
+                    resume_succeeded: resume_ok,
                     updates,
-                    error: None,
+                    error,
                     duration_secs: 0.0,
                     attempts,
                     os_version_before: pre_versions.get(node).cloned(),
                     os_version_after: post_versions.get(node).cloned(),
+                    error_category,
+                    remediation,
                 }
             })
             .collect())
@@ -904,64 +1169,134 @@ impl CauOrchestrator {
             }
         };
 
-        // ==== Install updates ====
-        info!("[Single] Installing updates on '{}' (max {} attempts)...", node, max_retries);
-        let wua = WuaUpdater::new(node, &self.cli.wua_query, self.rpc.clone());
-        let mut last_results: Vec<UpdateInstallResult> = Vec::new();
-        let mut attempts = 0u32;
-
-        for attempt in 1..=max_retries {
-            attempts = attempt;
-            match wua.install_updates() {
-                Ok(results) => {
-                    let all_ok = results.is_empty()
-                        || results.iter().all(|u| u.result_code.is_success());
-                    last_results = results;
-                    if all_ok {
-                        break;
-                    }
-                    if attempt < max_retries {
-                        warn!(
-                            "[Single] {}: attempt {}/{} had failures, retrying in 30s...",
-                            node, attempt, max_retries
-                        );
-                        thread::sleep(Duration::from_secs(30));
-                    }
-                }
-                Err(e) => {
-                    error!(
-                        "[Single] {}: attempt {}/{} error: {:#}",
-                        node, attempt, max_retries, e
-                    );
-                    last_results = vec![UpdateInstallResult {
-                        kb_id: "ERROR".into(),
-                        title: format!("{:#}", e),
-                        result_code: UpdateResultCode::Failed,
-                        hresult: -1,
-                        reboot_required: false,
-                    }];
-                    if attempt < max_retries {
-                        thread::sleep(Duration::from_secs(30));
-                    }
-                }
+        // ==== Pre-update script hook ====
+        if let Some(ref script) = self.cli.pre_update_script {
+            info!("[Single] Running pre-update script on '{}'...", node);
+            if let Err(e) = run_hook(&remote, node, script, "pre-update", &self.cli.cluster) {
+                error!("[Hook] Pre-update script failed on '{}': {:#}", node, e);
             }
         }
 
-        let update_ok =
-            last_results.is_empty() || last_results.iter().all(|u| u.result_code.is_success());
+        // ==== Install / Upgrade ====
+        let last_results: Vec<UpdateInstallResult>;
+        let update_ok: bool;
+        let reboot_ok: bool;
+        let attempts: u32;
 
-        // ==== Reboot if needed ====
-        let any_reboot = last_results.iter().any(|u| u.reboot_required);
-        let reboot_ok = if any_reboot {
-            warn!(
-                "[Single] Rebooting '{}' — cluster will lose quorum until node returns",
-                node
+        if let Some(ref iso_path) = self.cli.upgrade_iso {
+            // ---- Rolling OS Upgrade path ----
+            info!(
+                "[Single] Rolling OS upgrade on '{}' (ISO: {})...",
+                node, iso_path
             );
-            remote.reboot_and_wait(node, reboot_timeout).unwrap_or(false)
+            let upgrade_timeout = Duration::from_secs(self.cli.upgrade_timeout * 60);
+            let (u_ok, r_ok) =
+                os_upgrade::upgrade_node(&remote, node, iso_path, upgrade_timeout);
+            update_ok = u_ok;
+            reboot_ok = r_ok;
+            attempts = 1;
+            let result_code = if update_ok {
+                UpdateResultCode::Succeeded
+            } else {
+                UpdateResultCode::Failed
+            };
+            last_results = vec![UpdateInstallResult {
+                kb_id: "OS-UPGRADE".into(),
+                title: "Rolling OS upgrade via setup.exe".into(),
+                result_code,
+                hresult: if update_ok { 0 } else { -1 },
+                reboot_required: true,
+            }];
         } else {
-            info!("[Single] '{}' — no reboot needed", node);
-            true
-        };
+            // ---- WUA patching path ----
+            info!(
+                "[Single] Installing updates on '{}' (max {} attempts)...",
+                node, max_retries
+            );
+            let wua = WuaUpdater::new(node, &self.cli.wua_query, self.rpc.clone());
+            let mut wua_results: Vec<UpdateInstallResult> = Vec::new();
+            let mut wua_attempts = 0u32;
+
+            for attempt in 1..=max_retries {
+                wua_attempts = attempt;
+                match wua.install_updates() {
+                    Ok(results) => {
+                        let all_ok = results.is_empty()
+                            || results.iter().all(|u| u.result_code.is_success());
+                        wua_results = results;
+                        if all_ok {
+                            break;
+                        }
+                        if attempt < max_retries {
+                            warn!(
+                                "[Single] {}: attempt {}/{} had failures, retrying in 30s...",
+                                node, attempt, max_retries
+                            );
+                            thread::sleep(Duration::from_secs(30));
+                        }
+                    }
+                    Err(e) => {
+                        error!(
+                            "[Single] {}: attempt {}/{} error: {:#}",
+                            node, attempt, max_retries, e
+                        );
+                        wua_results = vec![UpdateInstallResult {
+                            kb_id: "ERROR".into(),
+                            title: format!("{:#}", e),
+                            result_code: UpdateResultCode::Failed,
+                            hresult: -1,
+                            reboot_required: false,
+                        }];
+                        if attempt < max_retries {
+                            thread::sleep(Duration::from_secs(30));
+                        }
+                    }
+                }
+            }
+
+            update_ok = wua_results.is_empty()
+                || wua_results.iter().all(|u| u.result_code.is_success());
+            attempts = wua_attempts;
+            last_results = wua_results;
+
+            // ==== Post-update script hook ====
+            if let Some(ref script) = self.cli.post_update_script {
+                info!("[Single] Running post-update script on '{}'...", node);
+                if let Err(e) =
+                    run_hook(&remote, node, script, "post-update", &self.cli.cluster)
+                {
+                    error!("[Hook] Post-update script failed on '{}': {:#}", node, e);
+                }
+            }
+
+            // ==== Reboot if needed ====
+            let any_reboot = last_results.iter().any(|u| u.reboot_required);
+            reboot_ok = if any_reboot {
+                // ==== Pre-reboot script hook ====
+                if let Some(ref script) = self.cli.pre_reboot_script {
+                    info!("[Single] Running pre-reboot script on '{}'...", node);
+                    if let Err(e) =
+                        run_hook(&remote, node, script, "pre-reboot", &self.cli.cluster)
+                    {
+                        error!("[Hook] Pre-reboot script failed on '{}': {:#}", node, e);
+                    }
+                }
+
+                // Suspend Bitlocker if VHDX boot before rebooting.
+                suspend_bitlocker_for_vhdx_nodes(&[node.to_string()], &self.rpc);
+
+                warn!(
+                    "[Single] Rebooting '{}' — cluster will lose quorum until node returns",
+                    node
+                );
+                remote
+                    .reboot_and_wait(node, reboot_timeout)
+                    .unwrap_or(false)
+            } else {
+                info!("[Single] '{}' — no reboot needed", node);
+                true
+            };
+        }
 
         // ==== Post-update OS version validation ====
         let version_after = match remote.get_os_version(node) {
@@ -992,6 +1327,30 @@ impl CauOrchestrator {
             if reboot_ok { "ok" } else { "failed" },
         );
 
+        // Classify errors if any phase failed
+        let (error, error_category, remediation) = if !update_ok {
+            let failed_hr = last_results
+                .iter()
+                .find(|u| matches!(u.result_code, UpdateResultCode::Failed))
+                .map(|u| u.hresult);
+            let msg = format!("Update installation failed on '{}'", node);
+            let ctx = error_classifier::ErrorContext {
+                phase: "install",
+                node,
+                hresult: failed_hr,
+            };
+            let cat = error_classifier::classify(&msg, &ctx);
+            let rem = error_classifier::remediation(&cat).to_string();
+            (Some(msg), Some(cat), Some(rem))
+        } else if !reboot_ok {
+            let msg = format!("Node '{}' did not return after reboot", node);
+            let cat = ErrorCategory::RebootHang;
+            let rem = error_classifier::remediation(&cat).to_string();
+            (Some(msg), Some(cat), Some(rem))
+        } else {
+            (None, None, None)
+        };
+
         Ok(NodeUpdateResult {
             node_name: node.to_string(),
             drain_succeeded: true,   // skipped — no drain needed
@@ -999,11 +1358,13 @@ impl CauOrchestrator {
             reboot_succeeded: reboot_ok,
             resume_succeeded: true,   // skipped — node auto-resumes
             updates: last_results,
-            error: None,
+            error,
             duration_secs: duration.as_secs_f64(),
             attempts,
             os_version_before: version_before,
             os_version_after: version_after,
+            error_category,
+            remediation,
         })
     }
 
@@ -1085,5 +1446,150 @@ impl CauOrchestrator {
         }
 
         Ok(report)
+    }
+}
+
+/// Execute a script hook on a remote node via the agent.
+/// Passes the node name, phase, and cluster as arguments to the script.
+/// Returns an error if the script exits non-zero or times out.
+fn run_hook(
+    remote: &RemoteNodeOps,
+    node: &str,
+    script_path: &str,
+    phase: &str,
+    cluster: &str,
+) -> Result<()> {
+    let args = vec![
+        node.to_string(),
+        phase.to_string(),
+        cluster.to_string(),
+    ];
+    let result = remote.run_script(node, script_path, &args, 300)?;
+
+    if result.timed_out {
+        bail!(
+            "Script '{}' timed out on '{}' (phase: {})",
+            script_path, node, phase
+        );
+    }
+
+    if result.exit_code != 0 {
+        if !result.stdout.is_empty() {
+            info!("[Hook] '{}' stdout: {}", node, result.stdout.trim());
+        }
+        if !result.stderr.is_empty() {
+            warn!("[Hook] '{}' stderr: {}", node, result.stderr.trim());
+        }
+        bail!(
+            "Script '{}' exited with code {} on '{}' (phase: {})",
+            script_path, result.exit_code, node, phase
+        );
+    }
+
+    if !result.stdout.is_empty() {
+        info!(
+            "[Hook] '{}' {} script output: {}",
+            node, phase, result.stdout.trim()
+        );
+    }
+    Ok(())
+}
+
+/// Convenience wrapper: classify an error message with phase/node context.
+fn classify_error(msg: &str, phase: &str, node: &str) -> ErrorCategory {
+    let ctx = error_classifier::ErrorContext {
+        phase,
+        node,
+        hresult: None,
+    };
+    error_classifier::classify(msg, &ctx)
+}
+
+/// Pre-flight reachability check: ping all nodes via the agent.
+/// Returns a list of unreachable node names.
+fn preflight_reachability_check(nodes: &[String], rpc: &BlockingRpcClient) -> Vec<String> {
+    let results: Vec<(String, bool)> = parallel_map(nodes, {
+        let rpc = rpc.clone();
+        move |node| {
+            let remote = RemoteNodeOps::new(rpc.clone());
+            let reachable = remote.is_node_reachable(&node);
+            if reachable {
+                info!("[Pre-flight] '{}' — agent reachable", node);
+            } else {
+                error!("[Pre-flight] '{}' — agent NOT reachable", node);
+            }
+            (node, reachable)
+        }
+    });
+
+    results
+        .into_iter()
+        .filter(|(_, ok)| !ok)
+        .map(|(node, _)| node)
+        .collect()
+}
+
+/// Check each node for VHDX boot and suspend Bitlocker if detected.
+/// Non-blocking: errors are logged but do not abort the run.
+fn suspend_bitlocker_for_vhdx_nodes(nodes: &[String], rpc: &BlockingRpcClient) {
+    let results: Vec<(String, bool)> = parallel_map(nodes, {
+        let rpc = rpc.clone();
+        move |node| {
+            let remote = RemoteNodeOps::new(rpc.clone());
+
+            // Step 1: Detect VHDX boot.
+            let is_vhdx = match remote.detect_vhdx_boot(&node) {
+                Ok(result) => {
+                    if result.is_vhdx_boot {
+                        info!(
+                            "[Bitlocker] '{}' boots from VHDX ({})",
+                            node, result.boot_disk_info
+                        );
+                    }
+                    result.is_vhdx_boot
+                }
+                Err(e) => {
+                    // Detection failed — skip Bitlocker suspend (assume physical disk).
+                    warn!(
+                        "[Bitlocker] Could not detect boot type for '{}' (skipping): {:#}",
+                        node, e
+                    );
+                    false
+                }
+            };
+
+            if !is_vhdx {
+                return (node, true);
+            }
+
+            // Step 2: Suspend Bitlocker for 1 reboot cycle.
+            match remote.suspend_bitlocker(&node, "C:", 1) {
+                Ok(result) => {
+                    if result.suspended {
+                        info!("[Bitlocker] '{}': {}", node, result.message);
+                    } else {
+                        warn!("[Bitlocker] '{}': {}", node, result.message);
+                    }
+                    (node, result.suspended)
+                }
+                Err(e) => {
+                    warn!(
+                        "[Bitlocker] Failed to suspend Bitlocker on '{}' (proceeding): {:#}",
+                        node, e
+                    );
+                    (node, false)
+                }
+            }
+        }
+    });
+
+    for (node, ok) in &results {
+        if !ok {
+            warn!(
+                "[Bitlocker] '{}' Bitlocker suspend may not have succeeded — \
+                 reboot may fail if Bitlocker is active on VHDX boot",
+                node
+            );
+        }
     }
 }

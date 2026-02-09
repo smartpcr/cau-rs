@@ -113,4 +113,29 @@ pub struct Cli {
     /// Auto-pause if current time exceeds this maintenance window end (HH:MM, 24h local time)
     #[arg(long)]
     pub maintenance_window_end: Option<String>,
+
+    /// Script to run on each node before installing updates (via agent RPC)
+    #[arg(long)]
+    pub pre_update_script: Option<String>,
+
+    /// Script to run on each node after installing updates (via agent RPC)
+    #[arg(long)]
+    pub post_update_script: Option<String>,
+
+    /// Script to run on each node before rebooting (via agent RPC)
+    #[arg(long)]
+    pub pre_reboot_script: Option<String>,
+
+    /// Path to ISO for rolling OS upgrade (on CSV or UNC share accessible by all nodes).
+    /// When set, uses in-place OS upgrade instead of WUA patching.
+    #[arg(long)]
+    pub upgrade_iso: Option<String>,
+
+    /// Per-node timeout in minutes for OS upgrade via setup.exe (default: 120 = 2 hours)
+    #[arg(long, default_value = "120")]
+    pub upgrade_timeout: u64,
+
+    /// Skip pre-flight agent reachability check (ping all nodes before starting)
+    #[arg(long)]
+    pub skip_reachability_check: bool,
 }

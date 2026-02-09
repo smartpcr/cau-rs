@@ -1,8 +1,11 @@
 use crate::rpc::BlockingRpcClient;
 use crate::types::{
-    BootTimeArgs, BootTimeResult, HealthCheckArgs, HealthCheckResult,
+    BootTimeArgs, BootTimeResult, ClusterFunctionalLevelArgs, ClusterFunctionalLevelResult,
+    ConfigureFirewallArgs, ConfigureFirewallResult, HealthCheckArgs, HealthCheckResult,
     MaintenanceValidationArgs, MaintenanceValidationResult, OsVersionArgs, OsVersionResult,
-    RebootArgs, StopServiceArgs, StopServiceResult,
+    RebootArgs, RollingUpgradeArgs, RollingUpgradeResult, ScriptArgs, ScriptResult,
+    StopServiceArgs, StopServiceResult, SuspendBitlockerArgs, SuspendBitlockerResult,
+    UpdateStoragePoolArgs, UpdateStoragePoolResult, VhdxBootCheckArgs, VhdxBootCheckResult,
 };
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -206,9 +209,111 @@ impl RemoteNodeOps {
         Ok(result)
     }
 
+    /// Execute a script on a remote node via the agent.
+    pub fn run_script(
+        &self,
+        node_name: &str,
+        path: &str,
+        args: &[String],
+        timeout_secs: u64,
+    ) -> Result<ScriptResult> {
+        let script_args = ScriptArgs {
+            path: path.to_string(),
+            args: args.to_vec(),
+            timeout_secs,
+        };
+        let result: ScriptResult =
+            self.rpc.call(node_name, "system.run_script", &script_args)?;
+        Ok(result)
+    }
+
+    /// Start a rolling OS upgrade on a remote node via the agent.
+    /// Mounts the ISO, runs setup.exe, and returns the result.
+    /// If setup.exe triggers a reboot, the RPC call will fail (expected).
+    pub fn rolling_upgrade(
+        &self,
+        node_name: &str,
+        iso_path: &str,
+        timeout_secs: u64,
+    ) -> Result<RollingUpgradeResult> {
+        let args = RollingUpgradeArgs {
+            iso_path: iso_path.to_string(),
+            extra_setup_args: vec![],
+            timeout_secs,
+        };
+        let result: RollingUpgradeResult =
+            self.rpc.call(node_name, "system.rolling_upgrade", &args)?;
+        Ok(result)
+    }
+
+    /// Update cluster functional level on a remote node via the agent.
+    /// Should be called on one node after all nodes have been upgraded.
+    pub fn set_cluster_functional_level(
+        &self,
+        node_name: &str,
+    ) -> Result<ClusterFunctionalLevelResult> {
+        let result: ClusterFunctionalLevelResult = self.rpc.call(
+            node_name,
+            "system.set_cluster_functional_level",
+            &ClusterFunctionalLevelArgs {},
+        )?;
+        Ok(result)
+    }
+
+    /// Update S2D storage pool version on a remote node via the agent.
+    /// Should be called after cluster functional level has been updated.
+    pub fn update_storage_pool(&self, node_name: &str) -> Result<UpdateStoragePoolResult> {
+        let result: UpdateStoragePoolResult = self.rpc.call(
+            node_name,
+            "system.update_storage_pool",
+            &UpdateStoragePoolArgs {},
+        )?;
+        Ok(result)
+    }
+
+    /// Detect whether a node boots from a VHD/VHDX file.
+    pub fn detect_vhdx_boot(&self, node_name: &str) -> Result<VhdxBootCheckResult> {
+        let result: VhdxBootCheckResult =
+            self.rpc
+                .call(node_name, "system.detect_vhdx_boot", &VhdxBootCheckArgs {})?;
+        Ok(result)
+    }
+
+    /// Suspend Bitlocker protection on a node for a reboot cycle.
+    pub fn suspend_bitlocker(
+        &self,
+        node_name: &str,
+        mount_point: &str,
+        reboot_count: u32,
+    ) -> Result<SuspendBitlockerResult> {
+        let args = SuspendBitlockerArgs {
+            mount_point: mount_point.to_string(),
+            reboot_count,
+        };
+        let result: SuspendBitlockerResult =
+            self.rpc.call(node_name, "system.suspend_bitlocker", &args)?;
+        Ok(result)
+    }
+
     /// Check if a node is reachable by pinging the win-rpc agent.
     pub fn is_node_reachable(&self, node_name: &str) -> bool {
         self.rpc.ping(node_name)
+    }
+
+    /// Configure a firewall rule on a remote node to allow the agent port.
+    pub fn configure_firewall(
+        &self,
+        node_name: &str,
+        rule_name: &str,
+        port: u16,
+    ) -> Result<ConfigureFirewallResult> {
+        let args = ConfigureFirewallArgs {
+            rule_name: rule_name.to_string(),
+            port,
+        };
+        let result: ConfigureFirewallResult =
+            self.rpc.call(node_name, "system.configure_firewall", &args)?;
+        Ok(result)
     }
 
     /// Check for unexpected reboots (Event ID 6008) and BSODs (Event ID 1001)
