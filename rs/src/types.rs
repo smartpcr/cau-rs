@@ -1,4 +1,5 @@
 use crate::error_classifier::ErrorCategory;
+use crate::state::StageEntry;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -62,6 +63,16 @@ pub struct UpdateInstallResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhaseResult {
+    pub phase: String,
+    pub started_at: String,
+    pub duration_secs: f64,
+    pub succeeded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeUpdateResult {
     pub node_name: String,
     pub drain_succeeded: bool,
@@ -80,6 +91,10 @@ pub struct NodeUpdateResult {
     pub error_category: Option<ErrorCategory>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remediation: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub phases: Vec<PhaseResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stage_history: Vec<StageEntry>,
 }
 
 #[derive(Debug, Serialize)]
@@ -294,4 +309,150 @@ pub struct ConfigureFirewallResult {
     pub success: bool,
     pub already_existed: bool,
     pub message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase_result_serialization_roundtrip() {
+        let phase = PhaseResult {
+            phase: "drain".into(),
+            started_at: "2025-01-15T10:00:00Z".into(),
+            duration_secs: 45.3,
+            succeeded: true,
+            detail: None,
+        };
+        let json = serde_json::to_string(&phase).unwrap();
+        assert!(json.contains("\"drain\""));
+        assert!(json.contains("45.3"));
+        assert!(!json.contains("detail")); // skip_serializing_if = None
+
+        let parsed: PhaseResult = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.phase, "drain");
+        assert!((parsed.duration_secs - 45.3).abs() < 0.001);
+        assert!(parsed.succeeded);
+    }
+
+    #[test]
+    fn phase_result_with_detail() {
+        let phase = PhaseResult {
+            phase: "install".into(),
+            started_at: "2025-01-15T10:01:00Z".into(),
+            duration_secs: 120.5,
+            succeeded: false,
+            detail: Some("WUA error 0x80070005".into()),
+        };
+        let json = serde_json::to_string(&phase).unwrap();
+        assert!(json.contains("\"detail\""));
+        assert!(json.contains("WUA error"));
+    }
+
+    #[test]
+    fn node_update_result_phases_default_empty() {
+        // Backward compatibility: deserializing without 'phases' gives empty vec
+        let json = r#"{
+            "node_name": "NODE1",
+            "drain_succeeded": true,
+            "update_succeeded": true,
+            "reboot_succeeded": true,
+            "resume_succeeded": true,
+            "updates": [],
+            "error": null,
+            "duration_secs": 60.0,
+            "attempts": 1
+        }"#;
+        let result: NodeUpdateResult = serde_json::from_str(json).unwrap();
+        assert!(result.phases.is_empty());
+        assert!(result.stage_history.is_empty());
+    }
+
+    #[test]
+    fn node_update_result_phases_serialization() {
+        let result = NodeUpdateResult {
+            node_name: "NODE1".into(),
+            drain_succeeded: true,
+            update_succeeded: true,
+            reboot_succeeded: true,
+            resume_succeeded: true,
+            updates: vec![],
+            error: None,
+            duration_secs: 300.0,
+            attempts: 1,
+            os_version_before: None,
+            os_version_after: None,
+            error_category: None,
+            remediation: None,
+            phases: vec![
+                PhaseResult {
+                    phase: "drain".into(),
+                    started_at: "2025-01-15T10:00:00Z".into(),
+                    duration_secs: 45.0,
+                    succeeded: true,
+                    detail: None,
+                },
+                PhaseResult {
+                    phase: "install".into(),
+                    started_at: "2025-01-15T10:01:00Z".into(),
+                    duration_secs: 120.0,
+                    succeeded: true,
+                    detail: None,
+                },
+                PhaseResult {
+                    phase: "reboot".into(),
+                    started_at: "2025-01-15T10:03:00Z".into(),
+                    duration_secs: 90.0,
+                    succeeded: true,
+                    detail: None,
+                },
+                PhaseResult {
+                    phase: "resume".into(),
+                    started_at: "2025-01-15T10:04:30Z".into(),
+                    duration_secs: 15.0,
+                    succeeded: true,
+                    detail: None,
+                },
+            ],
+            stage_history: vec![],
+        };
+
+        let json = serde_json::to_string_pretty(&result).unwrap();
+        assert!(json.contains("\"phases\""));
+        assert!(json.contains("\"drain\""));
+        assert!(json.contains("\"install\""));
+        assert!(json.contains("\"reboot\""));
+        assert!(json.contains("\"resume\""));
+
+        // Round-trip
+        let parsed: NodeUpdateResult = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.phases.len(), 4);
+        assert_eq!(parsed.phases[0].phase, "drain");
+        assert!((parsed.phases[0].duration_secs - 45.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn empty_phases_not_serialized() {
+        let result = NodeUpdateResult {
+            node_name: "NODE1".into(),
+            drain_succeeded: true,
+            update_succeeded: true,
+            reboot_succeeded: true,
+            resume_succeeded: true,
+            updates: vec![],
+            error: None,
+            duration_secs: 60.0,
+            attempts: 1,
+            os_version_before: None,
+            os_version_after: None,
+            error_category: None,
+            remediation: None,
+            phases: vec![],
+            stage_history: vec![],
+        };
+        let json = serde_json::to_string(&result).unwrap();
+        // When phases is empty, it should be omitted from JSON
+        assert!(!json.contains("phases"));
+        assert!(!json.contains("stage_history"));
+    }
 }

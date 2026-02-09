@@ -31,6 +31,7 @@ mod events;
 mod lock;
 mod os_upgrade;
 mod orchestrator;
+mod progress_server;
 mod remote;
 mod rpc;
 mod state;
@@ -42,12 +43,13 @@ mod wua;
 use anyhow::Result;
 use clap::Parser;
 use log::info;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use cli::Cli;
-use events::{EventBus, JsonFileEventSink};
+use events::{BroadcastEventSink, EventBus, JsonFileEventSink};
 use lock::RunLock;
 use orchestrator::CauOrchestrator;
+use progress_server::SharedRunState;
 use rpc::BlockingRpcClient;
 
 fn main() -> Result<()> {
@@ -105,9 +107,26 @@ fn main() -> Result<()> {
         event_bus.add_sink(Box::new(sink));
         info!("[Events] Structured event log: {}", path);
     }
+
+    // Set up shared run state and progress server.
+    let shared_state: SharedRunState = Arc::new(Mutex::new(None));
+    let (event_tx, _) = tokio::sync::broadcast::channel::<events::CauEvent>(256);
+
+    if cli.progress_port > 0 {
+        event_bus.add_sink(Box::new(BroadcastEventSink::new(event_tx.clone())));
+        progress_server::start(
+            runtime.handle(),
+            cli.progress_port,
+            shared_state.clone(),
+            event_tx,
+            std::path::PathBuf::from(&cli.state_dir),
+            cli.cluster.clone(),
+        );
+    }
+
     let events = Arc::new(event_bus);
 
-    let orchestrator = CauOrchestrator::new(cli, rpc, events);
+    let orchestrator = CauOrchestrator::new(cli, rpc, events, shared_state.clone());
     let report = orchestrator.run()?;
 
     std::process::exit(if report.failed_nodes > 0 { 1 } else { 0 });

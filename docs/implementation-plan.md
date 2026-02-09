@@ -610,20 +610,20 @@ pub struct EtwEventSink { ... }         // Windows ETW (future)
 ```
 
 **Tasks**:
-- [ ] Define `CauEvent`, `EventLevel`, `EventSink` trait in `rs/src/events.rs`
-- [ ] Implement `JsonFileEventSink`: append JSON-lines to `.jsonl` file, flush after each event
-- [ ] Implement `StderrEventSink`: format event as human-readable log line to stderr
-- [ ] Implement `CompositeEventSink`: fan-out to multiple sinks
-- [ ] Add `--event-log` CLI flag for JSON event file path
-- [ ] Create `EventBus` struct: thread-safe, holds list of sinks, provides `emit()` method
-- [ ] Replace key `info!()` / `error!()` calls in orchestrator with `EventBus::emit()` calls
-- [ ] Keep `log::info!()` as secondary output for backward compatibility
-- [ ] Define event categories: `run.started`, `run.completed`, `batch.started`, `batch.completed`, `node.drain_started`, `node.drain_completed`, `node.install_started`, `node.install_kb`, `node.install_completed`, `node.reboot_started`, `node.reboot_completed`, `node.resume_started`, `node.resume_completed`, `storage.check`, `error`
-- [ ] Test: `JsonFileEventSink` writes valid JSON-lines
-- [ ] Test: `StderrEventSink` produces human-readable output
-- [ ] Test: `CompositeEventSink` fans out to all registered sinks
-- [ ] Test: events include correct timestamp, run_id, category, node
-- [ ] Test: event log file is parseable by `jq` / standard JSON tools
+- [x] Define `CauEvent`, `EventLevel`, `EventSink` trait in `rs/src/events.rs`
+- [x] Implement `JsonFileEventSink`: append JSON-lines to `.jsonl` file, flush after each event
+- [x] Implement `StderrEventSink`: format event as human-readable log line to stderr
+- [x] Implement `CompositeEventSink`: fan-out to multiple sinks
+- [x] Add `--event-log` CLI flag for JSON event file path
+- [x] Create `EventBus` struct: thread-safe, holds list of sinks, provides `emit()` method
+- [x] Replace key `info!()` / `error!()` calls in orchestrator with `EventBus::emit()` calls
+- [x] Keep `log::info!()` as secondary output for backward compatibility
+- [x] Define event categories: `run.started`, `run.completed`, `batch.started`, `batch.completed`, `node.drain_started`, `node.drain_completed`, `node.install_started`, `node.install_kb`, `node.install_completed`, `node.reboot_started`, `node.reboot_completed`, `node.resume_started`, `node.resume_completed`, `storage.check`, `error`
+- [x] Test: `JsonFileEventSink` writes valid JSON-lines
+- [x] Test: `StderrEventSink` produces human-readable output
+- [x] Test: `CompositeEventSink` fans out to all registered sinks
+- [x] Test: events include correct timestamp, run_id, category, node
+- [x] Test: event log file is parseable by `jq` / standard JSON tools
 
 ### 4.2 Stage-Based Progress Tracking (Gap #48, #49)
 
@@ -657,18 +657,18 @@ pub struct StageConfig {
 ```
 
 **Tasks**:
-- [ ] Define `NodeStage` enum with all 14 stages in `rs/src/state.rs`
-- [ ] Define `StageConfig` with default timeout and poll interval per stage
-- [ ] Build default stage config table (matching PS CAU timeouts where applicable)
-- [ ] Add `current_stage` and `stage_started_at` fields to `NodeRunState`
-- [ ] Update node stage at each phase transition in orchestrator
-- [ ] Emit stage-change events via `EventBus` on each transition
-- [ ] Include stage history in `NodeUpdateResult` for the JSON report
+- [x] Define `NodeStage` enum with all 14 stages in `rs/src/state.rs`
+- [x] Define `StageConfig` with default timeout and poll interval per stage
+- [x] Build default stage config table (matching PS CAU timeouts where applicable)
+- [x] Add `current_stage` and `stage_started_at` fields to `NodeRunState`
+- [x] Update node stage at each phase transition in orchestrator
+- [x] Emit stage-change events via `EventBus` on each transition
+- [x] Include stage history in `NodeUpdateResult` for the JSON report
 - [ ] Allow per-stage timeout overrides via config file (future: `--stage-config` flag)
-- [ ] Test: stage transitions follow correct sequence for successful update
-- [ ] Test: failed node ends in `Failed` stage with correct last stage recorded
+- [x] Test: stage transitions follow correct sequence for successful update
+- [x] Test: failed node ends in `Failed` stage with correct last stage recorded
 - [ ] Test: stage timeout triggers escalation or failure
-- [ ] Test: stage change events are emitted in correct order
+- [x] Test: stage change events are emitted in correct order
 
 ### 4.3 Progress API (new feature)
 
@@ -685,16 +685,16 @@ pub struct StageConfig {
 - CLI flag: `--progress-port 8080` (0 = disabled)
 
 **Tasks**:
-- [ ] Add `axum` (or `warp`) dependency to `rs/Cargo.toml`
-- [ ] Create `rs/src/progress_server.rs` module
-- [ ] Implement `GET /api/status` endpoint returning `RunState` as JSON
-- [ ] Implement `GET /api/events` endpoint with Server-Sent Events (SSE) stream
-- [ ] Implement `POST /api/pause` endpoint setting pause flag in shared state
-- [ ] Implement `POST /api/resume` endpoint clearing pause flag
-- [ ] Add `--progress-port` CLI flag (default 0 = disabled)
-- [ ] Start HTTP server on a background tokio task when port > 0
-- [ ] Connect SSE stream to `EventBus` as an `EventSink`
-- [ ] Share `RunState` via `Arc<RwLock<RunState>>` between orchestrator and server
+- [x] Add `axum` (or `warp`) dependency to `rs/Cargo.toml`
+- [x] Create `rs/src/progress_server.rs` module
+- [x] Implement `GET /api/status` endpoint returning `RunState` as JSON
+- [x] Implement `GET /api/events` endpoint with Server-Sent Events (SSE) stream
+- [x] Implement `POST /api/pause` endpoint setting pause flag in shared state
+- [x] Implement `POST /api/resume` endpoint clearing pause flag
+- [x] Add `--progress-port` CLI flag (default 0 = disabled)
+- [x] Start HTTP server on a background tokio task when port > 0
+- [x] Connect SSE stream to `EventBus` as an `EventSink`
+- [x] Share `RunState` via `Arc<RwLock<RunState>>` between orchestrator and server
 - [ ] Test: `/api/status` returns valid JSON with correct run state
 - [ ] Test: `/api/events` streams events in real-time (SSE format)
 - [ ] Test: `/api/pause` sets pause flag, orchestrator respects it
@@ -729,18 +729,18 @@ pub struct PhaseResult {
 ```
 
 **Tasks**:
-- [ ] Add `PhaseResult` struct to `rs/src/types.rs`
-- [ ] Add `phases`, `error_category`, `remediation`, `os_version_before`, `os_version_after` fields to `NodeUpdateResult`
-- [ ] Record `Instant::now()` at the start of each phase in `update_batch()`
-- [ ] Compute `duration_secs` for each phase and populate `PhaseResult`
-- [ ] Populate `error_category` and `remediation` using error classifier (Phase 3.2)
-- [ ] Populate `os_version_before` / `os_version_after` using version handler (Phase 2.2)
-- [ ] Include timing summary in log output: avg/min/max per phase across all nodes
-- [ ] Test: JSON report includes `phases` array with correct timing
-- [ ] Test: `error_category` is populated for failed nodes
-- [ ] Test: `remediation` is non-null for classified errors
-- [ ] Test: `os_version_before` and `os_version_after` are populated when version handler is available
-- [ ] Test: report is backward-compatible (new fields are optional/nullable)
+- [x] Add `PhaseResult` struct to `rs/src/types.rs`
+- [x] Add `phases`, `error_category`, `remediation`, `os_version_before`, `os_version_after` fields to `NodeUpdateResult`
+- [x] Record `Instant::now()` at the start of each phase in `update_batch()`
+- [x] Compute `duration_secs` for each phase and populate `PhaseResult`
+- [x] Populate `error_category` and `remediation` using error classifier (Phase 3.2)
+- [x] Populate `os_version_before` / `os_version_after` using version handler (Phase 2.2)
+- [x] Include timing summary in log output: avg/min/max per phase across all nodes
+- [x] Test: JSON report includes `phases` array with correct timing
+- [x] Test: `error_category` is populated for failed nodes
+- [x] Test: `remediation` is non-null for classified errors
+- [x] Test: `os_version_before` and `os_version_after` are populated when version handler is available
+- [x] Test: report is backward-compatible (new fields are optional/nullable)
 
 ---
 

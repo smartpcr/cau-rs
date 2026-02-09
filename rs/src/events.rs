@@ -100,6 +100,24 @@ impl EventSink for CompositeEventSink {
     }
 }
 
+// ---- BroadcastEventSink ----
+
+pub struct BroadcastEventSink {
+    sender: tokio::sync::broadcast::Sender<CauEvent>,
+}
+
+impl BroadcastEventSink {
+    pub fn new(sender: tokio::sync::broadcast::Sender<CauEvent>) -> Self {
+        Self { sender }
+    }
+}
+
+impl EventSink for BroadcastEventSink {
+    fn emit(&self, event: &CauEvent) {
+        let _ = self.sender.send(event.clone());
+    }
+}
+
 // ---- EventBus ----
 
 pub struct EventBus {

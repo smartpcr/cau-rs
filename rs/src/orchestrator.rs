@@ -8,9 +8,10 @@ use crate::lock::RunLock;
 use crate::os_upgrade;
 use crate::remote::RemoteNodeOps;
 use crate::rpc::BlockingRpcClient;
-use crate::state::{self, is_past_maintenance_window, NodeStatus, RunPhase, RunState};
+use crate::progress_server::SharedRunState;
+use crate::state::{self, is_past_maintenance_window, NodeStage, NodeStatus, RunPhase, RunState, StageEntry};
 use crate::storage::StorageHealth;
-use crate::types::{CauRunReport, NodeUpdateResult, UpdateInstallResult, UpdateResultCode};
+use crate::types::{CauRunReport, NodeUpdateResult, PhaseResult, UpdateInstallResult, UpdateResultCode};
 use crate::util::parallel_map;
 use crate::wua::WuaUpdater;
 use anyhow::{bail, Context, Result};
@@ -28,12 +29,42 @@ pub struct CauOrchestrator {
     cluster: ClusterOps,
     rpc: BlockingRpcClient,
     events: Arc<EventBus>,
+    shared_state: SharedRunState,
 }
 
 impl CauOrchestrator {
-    pub fn new(cli: Cli, rpc: BlockingRpcClient, events: Arc<EventBus>) -> Self {
+    pub fn new(cli: Cli, rpc: BlockingRpcClient, events: Arc<EventBus>, shared_state: SharedRunState) -> Self {
         let cluster = ClusterOps::new(&cli.cluster);
-        Self { cli, cluster, rpc, events }
+        Self { cli, cluster, rpc, events, shared_state }
+    }
+
+    /// Sync a snapshot of the run state to the shared progress state.
+    fn sync_shared_state(&self, run_state: &RunState) {
+        *self.shared_state.lock().unwrap() = Some(run_state.clone());
+    }
+
+    /// Record a stage transition for a set of nodes, emitting a stage_changed event.
+    fn set_stages(
+        &self,
+        stages: &mut HashMap<String, Vec<StageEntry>>,
+        nodes: &[String],
+        stage: NodeStage,
+    ) {
+        let ts = Utc::now().to_rfc3339();
+        for node in nodes {
+            let entry = StageEntry {
+                stage: stage.clone(),
+                entered_at: ts.clone(),
+            };
+            stages.entry(node.clone()).or_default().push(entry);
+            self.events.emit(
+                EventLevel::Info,
+                "node.stage_changed",
+                Some(node),
+                &format!("{} -> {}", node, stage),
+                json!({"stage": stage.to_string()}),
+            );
+        }
     }
 
     /// Execute the full CAU run: enumerate -> canary -> fleet batches -> report.
@@ -203,6 +234,7 @@ impl CauOrchestrator {
         if let Err(e) = run_state.save(&state_path) {
             warn!("[State] Failed to save initial state: {:#}", e);
         }
+        self.sync_shared_state(&run_state);
 
         let is_upgrade_mode = self.cli.upgrade_iso.is_some();
         if is_upgrade_mode {
@@ -374,6 +406,7 @@ impl CauOrchestrator {
             if let Err(e) = run_state.save(&state_path) {
                 warn!("[State] Failed to save canary checkpoint: {:#}", e);
             }
+            self.sync_shared_state(&run_state);
 
             all_results.lock().unwrap().extend(canary_results);
 
@@ -514,6 +547,7 @@ impl CauOrchestrator {
             if let Err(e) = run_state.save(&state_path) {
                 warn!("[State] Failed to save batch {} checkpoint: {:#}", i + 1, e);
             }
+            self.sync_shared_state(&run_state);
 
             all_results.lock().unwrap().extend(batch_results);
 
@@ -552,6 +586,7 @@ impl CauOrchestrator {
                     if let Err(e) = run_state.save(&state_path) {
                         warn!("[State] Failed to save paused state: {:#}", e);
                     }
+                    self.sync_shared_state(&run_state);
                     let _ = RunState::clear_pause_signal(&state_dir, &self.cli.cluster);
                     return self.build_report(start_time, start_instant, total_nodes, all_results);
                 }
@@ -582,6 +617,7 @@ impl CauOrchestrator {
         if let Err(e) = run_state.save(&state_path) {
             warn!("[State] Failed to save final state: {:#}", e);
         }
+        self.sync_shared_state(&run_state);
         if let Err(e) = RunState::archive(&state_path) {
             warn!("[State] Failed to archive state file: {:#}", e);
         }
@@ -592,6 +628,7 @@ impl CauOrchestrator {
     /// Update a single batch of nodes in parallel.
     /// Phases: maintenance check -> drain -> S2D settle -> install (with retry) -> reboot -> stabilize -> resume
     fn update_batch(&self, nodes: &[String]) -> Result<Vec<NodeUpdateResult>> {
+        let batch_timer = Instant::now();
         let drain_timeout = Duration::from_secs(self.cli.drain_timeout * 60);
         let reboot_timeout = Duration::from_secs(self.cli.reboot_timeout * 60);
         let stabilization = Duration::from_secs(self.cli.stabilization);
@@ -609,8 +646,12 @@ impl CauOrchestrator {
         let upgrade_timeout = Duration::from_secs(self.cli.upgrade_timeout * 60);
         let rpc = self.rpc.clone();
 
+        // Stage tracking for this batch
+        let mut stages: HashMap<String, Vec<StageEntry>> = HashMap::new();
+
         // ==== Phase 0: Storage maintenance mode validation ====
         if !self.cli.skip_maintenance_check && !self.cli.no_storage_check {
+            self.set_stages(&mut stages, nodes, NodeStage::ValidatingMaintenance);
             info!(
                 "[Batch] Phase 0: Validating S2D maintenance mode for {} node(s)...",
                 nodes.len()
@@ -675,6 +716,8 @@ impl CauOrchestrator {
                             os_version_after: None,
                             error_category: Some(cat),
                             remediation: Some(rem),
+                            phases: vec![],
+                            stage_history: stages.remove(n).unwrap_or_default(),
                         }
                     })
                     .collect());
@@ -697,6 +740,9 @@ impl CauOrchestrator {
         };
 
         // ==== Phase 1: Parallel drain ====
+        self.set_stages(&mut stages, nodes, NodeStage::Draining);
+        let drain_ts = Utc::now().to_rfc3339();
+        let drain_timer = Instant::now();
         info!("[Batch] Phase 1: Draining {} node(s)...", nodes.len());
         self.events.emit(EventLevel::Info, "node.drain_started", None,
             &format!("Draining {} node(s)", nodes.len()),
@@ -716,6 +762,8 @@ impl CauOrchestrator {
                     (node, result)
                 }
             });
+
+        let drain_secs = drain_timer.elapsed().as_secs_f64();
 
         // Emit drain completed event
         {
@@ -772,12 +820,20 @@ impl CauOrchestrator {
                         resume_succeeded: false,
                         updates: vec![],
                         error: Some(err_msg),
-                        duration_secs: 0.0,
+                        duration_secs: drain_secs,
                         attempts: 1,
                         os_version_before: None,
                         os_version_after: None,
                         error_category: Some(cat),
                         remediation: Some(rem),
+                        phases: vec![PhaseResult {
+                            phase: "drain".into(),
+                            started_at: drain_ts.clone(),
+                            duration_secs: drain_secs,
+                            succeeded: drained,
+                            detail: None,
+                        }],
+                        stage_history: stages.remove(n).unwrap_or_default(),
                     }
                 })
                 .collect());
@@ -785,6 +841,7 @@ impl CauOrchestrator {
 
         // ==== Phase 1.5: Wait for S2D to settle after drain ====
         if check_storage {
+            self.set_stages(&mut stages, nodes, NodeStage::WaitingForStorage);
             info!("[Batch] Phase 1.5: S2D stabilization post-drain...");
             // Use first node in batch that wasn't drained for the storage query.
             // All nodes in the batch are drained, so pick any online node from cluster.
@@ -847,9 +904,16 @@ impl CauOrchestrator {
         // ==== Phase 2+3: Install + Reboot (WUA or Rolling OS Upgrade) ====
         let update_results: Vec<(String, Vec<UpdateInstallResult>, u32)>;
         let reboot_results: HashMap<String, bool>;
+        let install_ts: String;
+        let install_secs: f64;
+        let reboot_phase_ts: Option<String>;
+        let reboot_phase_secs: Option<f64>;
 
         if let Some(ref iso_path) = upgrade_iso {
             // ---- Rolling OS Upgrade path ----
+            install_ts = Utc::now().to_rfc3339();
+            let install_timer = Instant::now();
+            self.set_stages(&mut stages, nodes, NodeStage::Installing);
             info!(
                 "[Batch] Phase 2: Rolling OS upgrade on {} node(s) (ISO: {})...",
                 nodes.len(),
@@ -905,8 +969,14 @@ impl CauOrchestrator {
                 stabilization.as_secs_f64()
             );
             thread::sleep(stabilization);
+            install_secs = install_timer.elapsed().as_secs_f64();
+            reboot_phase_ts = None;
+            reboot_phase_secs = None;
         } else {
             // ---- WUA patching path (original flow) ----
+            install_ts = Utc::now().to_rfc3339();
+            let install_timer = Instant::now();
+            self.set_stages(&mut stages, nodes, NodeStage::Installing);
             info!(
                 "[Batch] Phase 2: Installing updates on {} node(s) (max {} attempts)...",
                 nodes.len(),
@@ -962,6 +1032,7 @@ impl CauOrchestrator {
                     (node, last_results, attempts)
                 }
             });
+            install_secs = install_timer.elapsed().as_secs_f64();
 
             // ==== Phase 2.5: Post-update script hook ====
             if let Some(ref script) = post_update_script {
@@ -1040,7 +1111,10 @@ impl CauOrchestrator {
             }
 
             // ==== Phase 3: Parallel reboot ====
+            let reboot_ts_val = Utc::now().to_rfc3339();
+            let reboot_timer = Instant::now();
             reboot_results = if any_reboot {
+                self.set_stages(&mut stages, nodes, NodeStage::Rebooting);
                 let needs_reboot_nodes: Vec<&str> = update_results.iter()
                     .filter(|(_, updates, _)| updates.iter().any(|u| u.reboot_required))
                     .map(|(n, _, _)| n.as_str()).collect();
@@ -1073,8 +1147,11 @@ impl CauOrchestrator {
                 info!("[Batch] No reboots needed");
                 nodes.iter().map(|n| (n.clone(), true)).collect()
             };
+            reboot_phase_ts = if any_reboot { Some(reboot_ts_val) } else { None };
+            reboot_phase_secs = if any_reboot { Some(reboot_timer.elapsed().as_secs_f64()) } else { None };
 
             // ==== Phase 3.5: Post-reboot stabilization ====
+            self.set_stages(&mut stages, nodes, NodeStage::Stabilizing);
             info!(
                 "[Batch] Phase 3.5: Stabilization ({:.0}s)...",
                 stabilization.as_secs_f64()
@@ -1110,6 +1187,7 @@ impl CauOrchestrator {
             .collect();
 
         // ==== Phase 3.8: Post-update OS version validation ====
+        self.set_stages(&mut stages, nodes, NodeStage::Verifying);
         let post_versions: HashMap<String, String> = {
             let results: Vec<(String, Option<String>)> = parallel_map(nodes, {
                 let rpc = rpc.clone();
@@ -1141,6 +1219,9 @@ impl CauOrchestrator {
         };
 
         // ==== Phase 4: Parallel resume ====
+        let resume_ts = Utc::now().to_rfc3339();
+        let resume_timer = Instant::now();
+        self.set_stages(&mut stages, nodes, NodeStage::Resuming);
         info!("[Batch] Phase 4: Resuming {} node(s)...", nodes.len());
         self.events.emit(EventLevel::Info, "node.resume_started", None,
             &format!("Resuming {} node(s)", nodes.len()),
@@ -1153,6 +1234,7 @@ impl CauOrchestrator {
                 (node, ok)
             }
         });
+        let resume_secs = resume_timer.elapsed().as_secs_f64();
         let resume_map: HashMap<&str, bool> = resume_results
             .iter()
             .map(|(n, ok)| (n.as_str(), *ok))
@@ -1240,6 +1322,56 @@ impl CauOrchestrator {
                     (None, None, None)
                 };
 
+                // Record final stage
+                let all_ok = update_ok && reboot_ok && resume_ok;
+                let final_stage = if all_ok { NodeStage::Complete } else { NodeStage::Failed };
+                let ts = Utc::now().to_rfc3339();
+                let mut history = stages.remove(node).unwrap_or_default();
+                history.push(StageEntry {
+                    stage: final_stage.clone(),
+                    entered_at: ts,
+                });
+                self.events.emit(
+                    if all_ok { EventLevel::Info } else { EventLevel::Error },
+                    "node.stage_changed",
+                    Some(node),
+                    &format!("{} -> {}", node, final_stage),
+                    json!({"stage": final_stage.to_string()}),
+                );
+
+                let mut node_phases = vec![
+                    PhaseResult {
+                        phase: "drain".into(),
+                        started_at: drain_ts.clone(),
+                        duration_secs: drain_secs,
+                        succeeded: true,
+                        detail: None,
+                    },
+                    PhaseResult {
+                        phase: "install".into(),
+                        started_at: install_ts.clone(),
+                        duration_secs: install_secs,
+                        succeeded: update_ok,
+                        detail: None,
+                    },
+                ];
+                if let (Some(ref rts), Some(rsecs)) = (&reboot_phase_ts, reboot_phase_secs) {
+                    node_phases.push(PhaseResult {
+                        phase: "reboot".into(),
+                        started_at: rts.clone(),
+                        duration_secs: rsecs,
+                        succeeded: reboot_ok,
+                        detail: None,
+                    });
+                }
+                node_phases.push(PhaseResult {
+                    phase: "resume".into(),
+                    started_at: resume_ts.clone(),
+                    duration_secs: resume_secs,
+                    succeeded: resume_ok,
+                    detail: None,
+                });
+
                 NodeUpdateResult {
                     node_name: node.clone(),
                     drain_succeeded: true,
@@ -1248,12 +1380,14 @@ impl CauOrchestrator {
                     resume_succeeded: resume_ok,
                     updates,
                     error,
-                    duration_secs: 0.0,
+                    duration_secs: batch_timer.elapsed().as_secs_f64(),
                     attempts,
                     os_version_before: pre_versions.get(node).cloned(),
                     os_version_after: post_versions.get(node).cloned(),
                     error_category,
                     remediation,
+                    phases: node_phases,
+                    stage_history: history,
                 }
             })
             .collect())
@@ -1267,6 +1401,9 @@ impl CauOrchestrator {
         let max_retries = self.cli.max_retries;
         let node_start = Instant::now();
         let remote = RemoteNodeOps::new(self.rpc.clone());
+        let nodes_vec = vec![node.to_string()];
+        let mut stages: HashMap<String, Vec<StageEntry>> = HashMap::new();
+        let mut node_phases: Vec<PhaseResult> = Vec::new();
 
         // ==== Pre-install OS version ====
         let version_before = match remote.get_os_version(node) {
@@ -1289,6 +1426,9 @@ impl CauOrchestrator {
         }
 
         // ==== Install / Upgrade ====
+        let install_ts = Utc::now().to_rfc3339();
+        let install_timer = Instant::now();
+        self.set_stages(&mut stages, &nodes_vec, NodeStage::Installing);
         let last_results: Vec<UpdateInstallResult>;
         let update_ok: bool;
         let reboot_ok: bool;
@@ -1318,6 +1458,13 @@ impl CauOrchestrator {
                 hresult: if update_ok { 0 } else { -1 },
                 reboot_required: true,
             }];
+            node_phases.push(PhaseResult {
+                phase: "install".into(),
+                started_at: install_ts.clone(),
+                duration_secs: install_timer.elapsed().as_secs_f64(),
+                succeeded: update_ok,
+                detail: None,
+            });
         } else {
             // ---- WUA patching path ----
             info!(
@@ -1369,6 +1516,13 @@ impl CauOrchestrator {
                 || wua_results.iter().all(|u| u.result_code.is_success());
             attempts = wua_attempts;
             last_results = wua_results;
+            node_phases.push(PhaseResult {
+                phase: "install".into(),
+                started_at: install_ts.clone(),
+                duration_secs: install_timer.elapsed().as_secs_f64(),
+                succeeded: update_ok,
+                detail: None,
+            });
 
             // ==== Post-update script hook ====
             if let Some(ref script) = self.cli.post_update_script {
@@ -1382,7 +1536,10 @@ impl CauOrchestrator {
 
             // ==== Reboot if needed ====
             let any_reboot = last_results.iter().any(|u| u.reboot_required);
+            let reboot_ts = Utc::now().to_rfc3339();
+            let reboot_timer = Instant::now();
             reboot_ok = if any_reboot {
+                self.set_stages(&mut stages, &nodes_vec, NodeStage::Rebooting);
                 // ==== Pre-reboot script hook ====
                 if let Some(ref script) = self.cli.pre_reboot_script {
                     info!("[Single] Running pre-reboot script on '{}'...", node);
@@ -1407,9 +1564,19 @@ impl CauOrchestrator {
                 info!("[Single] '{}' — no reboot needed", node);
                 true
             };
+            if any_reboot {
+                node_phases.push(PhaseResult {
+                    phase: "reboot".into(),
+                    started_at: reboot_ts,
+                    duration_secs: reboot_timer.elapsed().as_secs_f64(),
+                    succeeded: reboot_ok,
+                    detail: None,
+                });
+            }
         }
 
         // ==== Post-update OS version validation ====
+        self.set_stages(&mut stages, &nodes_vec, NodeStage::Verifying);
         let version_after = match remote.get_os_version(node) {
             Ok(v) => {
                 info!("[Single] '{}' post-update: {} (build {})", node, v.version, v.build);
@@ -1462,6 +1629,11 @@ impl CauOrchestrator {
             (None, None, None)
         };
 
+        // Record final stage
+        let all_ok = update_ok && reboot_ok;
+        let final_stage = if all_ok { NodeStage::Complete } else { NodeStage::Failed };
+        self.set_stages(&mut stages, &nodes_vec, final_stage);
+
         Ok(NodeUpdateResult {
             node_name: node.to_string(),
             drain_succeeded: true,   // skipped — no drain needed
@@ -1476,6 +1648,8 @@ impl CauOrchestrator {
             os_version_after: version_after,
             error_category,
             remediation,
+            phases: node_phases,
+            stage_history: stages.remove(node).unwrap_or_default(),
         })
     }
 
@@ -1544,6 +1718,30 @@ impl CauOrchestrator {
                 String::new()
             };
             info!("  {:<20} {:<8} [{}]{}", r.node_name, status, summary, retry);
+        }
+
+        // Phase timing summary
+        let mut phase_stats: HashMap<String, Vec<f64>> = HashMap::new();
+        for r in &results {
+            for p in &r.phases {
+                phase_stats.entry(p.phase.clone()).or_default().push(p.duration_secs);
+            }
+        }
+        if !phase_stats.is_empty() {
+            info!("");
+            info!("  Phase timing (across all nodes):");
+            for phase_name in &["drain", "install", "reboot", "resume"] {
+                if let Some(durations) = phase_stats.get(*phase_name) {
+                    let count = durations.len();
+                    let avg = durations.iter().sum::<f64>() / count as f64;
+                    let min = durations.iter().cloned().fold(f64::INFINITY, f64::min);
+                    let max = durations.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                    info!(
+                        "    {:<12} avg {:>7.1}s  min {:>7.1}s  max {:>7.1}s  ({} nodes)",
+                        phase_name, avg, min, max, count
+                    );
+                }
+            }
         }
 
         let report = CauRunReport {

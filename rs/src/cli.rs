@@ -142,4 +142,8 @@ pub struct Cli {
     /// Write structured JSON-line events to this file path
     #[arg(long)]
     pub event_log: Option<String>,
+
+    /// Expose progress API on localhost at this port (0 = disabled)
+    #[arg(long, default_value = "0")]
+    pub progress_port: u16,
 }

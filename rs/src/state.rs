@@ -4,6 +4,7 @@ use chrono::{Local, Timelike};
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// High-level phase of the CAU run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,17 +52,141 @@ impl std::fmt::Display for NodeStatus {
     }
 }
 
+/// Fine-grained per-node stage within a batch update cycle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NodeStage {
+    Pending,
+    ValidatingMaintenance,
+    Draining,
+    WaitingForStorage,
+    Scanning,
+    Downloading,
+    Installing,
+    Rebooting,
+    WaitingForBoot,
+    Stabilizing,
+    Resuming,
+    Verifying,
+    Complete,
+    Failed,
+}
+
+impl std::fmt::Display for NodeStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Pending => write!(f, "Pending"),
+            Self::ValidatingMaintenance => write!(f, "ValidatingMaintenance"),
+            Self::Draining => write!(f, "Draining"),
+            Self::WaitingForStorage => write!(f, "WaitingForStorage"),
+            Self::Scanning => write!(f, "Scanning"),
+            Self::Downloading => write!(f, "Downloading"),
+            Self::Installing => write!(f, "Installing"),
+            Self::Rebooting => write!(f, "Rebooting"),
+            Self::WaitingForBoot => write!(f, "WaitingForBoot"),
+            Self::Stabilizing => write!(f, "Stabilizing"),
+            Self::Resuming => write!(f, "Resuming"),
+            Self::Verifying => write!(f, "Verifying"),
+            Self::Complete => write!(f, "Complete"),
+            Self::Failed => write!(f, "Failed"),
+        }
+    }
+}
+
+/// A record of when a node entered a particular stage.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StageEntry {
+    pub stage: NodeStage,
+    pub entered_at: String,
+}
+
+/// Default timeout and poll interval for each stage.
+pub struct StageConfig {
+    pub timeout: Duration,
+    pub poll_interval: Duration,
+}
+
+/// Returns the default StageConfig for a given stage.
+/// These match the PS CAU default timeouts where applicable.
+pub fn default_stage_config(stage: &NodeStage) -> StageConfig {
+    match stage {
+        NodeStage::Pending => StageConfig {
+            timeout: Duration::from_secs(0),
+            poll_interval: Duration::from_secs(0),
+        },
+        NodeStage::ValidatingMaintenance => StageConfig {
+            timeout: Duration::from_secs(60),
+            poll_interval: Duration::from_secs(10),
+        },
+        NodeStage::Draining => StageConfig {
+            timeout: Duration::from_secs(15 * 60),
+            poll_interval: Duration::from_secs(15),
+        },
+        NodeStage::WaitingForStorage => StageConfig {
+            timeout: Duration::from_secs(60 * 60),
+            poll_interval: Duration::from_secs(30),
+        },
+        NodeStage::Scanning => StageConfig {
+            timeout: Duration::from_secs(10 * 60),
+            poll_interval: Duration::from_secs(30),
+        },
+        NodeStage::Downloading => StageConfig {
+            timeout: Duration::from_secs(30 * 60),
+            poll_interval: Duration::from_secs(30),
+        },
+        NodeStage::Installing => StageConfig {
+            timeout: Duration::from_secs(60 * 60),
+            poll_interval: Duration::from_secs(30),
+        },
+        NodeStage::Rebooting => StageConfig {
+            timeout: Duration::from_secs(30 * 60),
+            poll_interval: Duration::from_secs(15),
+        },
+        NodeStage::WaitingForBoot => StageConfig {
+            timeout: Duration::from_secs(30 * 60),
+            poll_interval: Duration::from_secs(15),
+        },
+        NodeStage::Stabilizing => StageConfig {
+            timeout: Duration::from_secs(5 * 60),
+            poll_interval: Duration::from_secs(30),
+        },
+        NodeStage::Resuming => StageConfig {
+            timeout: Duration::from_secs(10 * 60),
+            poll_interval: Duration::from_secs(15),
+        },
+        NodeStage::Verifying => StageConfig {
+            timeout: Duration::from_secs(5 * 60),
+            poll_interval: Duration::from_secs(15),
+        },
+        NodeStage::Complete => StageConfig {
+            timeout: Duration::from_secs(0),
+            poll_interval: Duration::from_secs(0),
+        },
+        NodeStage::Failed => StageConfig {
+            timeout: Duration::from_secs(0),
+            poll_interval: Duration::from_secs(0),
+        },
+    }
+}
+
 /// Per-node state within the persistent run state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeRunState {
     pub name: String,
     pub status: NodeStatus,
+    #[serde(default = "default_node_stage")]
+    pub current_stage: NodeStage,
+    #[serde(default)]
+    pub stage_history: Vec<StageEntry>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub os_version_before: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub os_version_after: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<NodeUpdateResult>,
+}
+
+fn default_node_stage() -> NodeStage {
+    NodeStage::Pending
 }
 
 /// Persistent run state — checkpointed to disk after each batch.
@@ -95,6 +220,8 @@ impl RunState {
                 .map(|n| NodeRunState {
                     name: n.clone(),
                     status: NodeStatus::Pending,
+                    current_stage: NodeStage::Pending,
+                    stage_history: vec![],
                     os_version_before: None,
                     os_version_after: None,
                     result: None,
@@ -170,6 +297,35 @@ impl RunState {
         {
             ns.status = status;
         }
+    }
+
+    /// Transition a node to a new stage, recording the change in stage_history.
+    /// Returns the previous stage (if the node was found).
+    pub fn set_node_stage(&mut self, name: &str, stage: NodeStage) -> Option<NodeStage> {
+        if let Some(ns) = self
+            .node_states
+            .iter_mut()
+            .find(|n| n.name.eq_ignore_ascii_case(name))
+        {
+            let prev = ns.current_stage.clone();
+            ns.current_stage = stage.clone();
+            ns.stage_history.push(StageEntry {
+                stage,
+                entered_at: chrono::Utc::now().to_rfc3339(),
+            });
+            Some(prev)
+        } else {
+            None
+        }
+    }
+
+    /// Get a node's current stage history (clone).
+    pub fn get_stage_history(&self, name: &str) -> Vec<StageEntry> {
+        self.node_states
+            .iter()
+            .find(|n| n.name.eq_ignore_ascii_case(name))
+            .map(|ns| ns.stage_history.clone())
+            .unwrap_or_default()
     }
 
     /// Update a node's result after batch completion.
@@ -351,6 +507,8 @@ mod tests {
             os_version_after: if succeeded { Some("10.0.20349".into()) } else { None },
             error_category: None,
             remediation: None,
+            phases: vec![],
+            stage_history: vec![],
         }
     }
 
@@ -691,5 +849,120 @@ mod tests {
         assert!(!RunState::is_pause_signaled(&dir, "TESTCLUSTER"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage_transitions_correct_sequence() {
+        let mut state = sample_state();
+        let stages = [
+            NodeStage::Draining,
+            NodeStage::WaitingForStorage,
+            NodeStage::Installing,
+            NodeStage::Rebooting,
+            NodeStage::Stabilizing,
+            NodeStage::Resuming,
+            NodeStage::Verifying,
+            NodeStage::Complete,
+        ];
+        for stage in &stages {
+            state.set_node_stage("NODE1", stage.clone());
+        }
+        let history = state.get_stage_history("NODE1");
+        assert_eq!(history.len(), stages.len());
+        for (i, entry) in history.iter().enumerate() {
+            assert_eq!(entry.stage, stages[i]);
+            assert!(!entry.entered_at.is_empty());
+        }
+        assert_eq!(state.node_states[0].current_stage, NodeStage::Complete);
+    }
+
+    #[test]
+    fn failed_node_ends_in_failed_stage() {
+        let mut state = sample_state();
+        state.set_node_stage("NODE2", NodeStage::Draining);
+        state.set_node_stage("NODE2", NodeStage::Installing);
+        state.set_node_stage("NODE2", NodeStage::Failed);
+
+        assert_eq!(state.node_states[1].current_stage, NodeStage::Failed);
+        let history = state.get_stage_history("NODE2");
+        assert_eq!(history.len(), 3);
+        assert_eq!(history.last().unwrap().stage, NodeStage::Failed);
+    }
+
+    #[test]
+    fn set_node_stage_returns_previous() {
+        let mut state = sample_state();
+        let prev = state.set_node_stage("NODE1", NodeStage::Draining);
+        assert_eq!(prev, Some(NodeStage::Pending));
+
+        let prev = state.set_node_stage("NODE1", NodeStage::Installing);
+        assert_eq!(prev, Some(NodeStage::Draining));
+
+        let prev = state.set_node_stage("NONEXISTENT", NodeStage::Failed);
+        assert!(prev.is_none());
+    }
+
+    #[test]
+    fn stage_history_serializes_in_state() {
+        let dir = std::env::temp_dir().join("cau-state-test-stages");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut state = sample_state();
+        state.set_node_stage("NODE1", NodeStage::Draining);
+        state.set_node_stage("NODE1", NodeStage::Installing);
+        state.set_node_stage("NODE1", NodeStage::Complete);
+
+        let path = dir.join("state.json");
+        state.save(&path).unwrap();
+
+        let loaded = RunState::load(&path).unwrap();
+        let history = loaded.get_stage_history("NODE1");
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0].stage, NodeStage::Draining);
+        assert_eq!(history[1].stage, NodeStage::Installing);
+        assert_eq!(history[2].stage, NodeStage::Complete);
+        assert_eq!(loaded.node_states[0].current_stage, NodeStage::Complete);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_stage_config_timeouts_are_sensible() {
+        // Active stages should have non-zero timeouts
+        let active_stages = [
+            NodeStage::ValidatingMaintenance,
+            NodeStage::Draining,
+            NodeStage::WaitingForStorage,
+            NodeStage::Scanning,
+            NodeStage::Downloading,
+            NodeStage::Installing,
+            NodeStage::Rebooting,
+            NodeStage::WaitingForBoot,
+            NodeStage::Stabilizing,
+            NodeStage::Resuming,
+            NodeStage::Verifying,
+        ];
+        for stage in &active_stages {
+            let config = default_stage_config(stage);
+            assert!(config.timeout.as_secs() > 0, "{} should have non-zero timeout", stage);
+            assert!(config.poll_interval.as_secs() > 0, "{} should have non-zero poll_interval", stage);
+        }
+
+        // Terminal stages should have zero timeouts
+        let terminal_stages = [NodeStage::Pending, NodeStage::Complete, NodeStage::Failed];
+        for stage in &terminal_stages {
+            let config = default_stage_config(stage);
+            assert_eq!(config.timeout.as_secs(), 0, "{} should have zero timeout", stage);
+        }
+    }
+
+    #[test]
+    fn new_state_nodes_start_at_pending_stage() {
+        let state = sample_state();
+        for ns in &state.node_states {
+            assert_eq!(ns.current_stage, NodeStage::Pending);
+            assert!(ns.stage_history.is_empty());
+        }
     }
 }

@@ -16,7 +16,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 log = "0.4"
 env_logger = "0.11"
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros"] }
+axum = "0.8"
+tokio-stream = { version = "0.1", features = ["sync"] }
 
 # win-rpc client for remote operations
 win-rpc-client = { path = "../win-rpc/client" }
