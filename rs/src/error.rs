@@ -22,4 +22,14 @@ pub enum CauError {
 
     #[error("Storage not healthy — refusing to proceed")]
     StorageUnhealthy,
+
+    #[error(
+        "CAU run lock held by '{holder}' (run '{run_id}', {age_secs}s ago). \
+         Use --force-unlock to override."
+    )]
+    RunLockHeld {
+        holder: String,
+        run_id: String,
+        age_secs: u64,
+    },
 }

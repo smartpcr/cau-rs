@@ -24,10 +24,12 @@ win-rpc-client = { path = "../win-rpc/client" }
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.61"
 features = [
-    # ClusAPI — drain, resume, enumerate, node state
+    # ClusAPI — drain, resume, enumerate, node state, cluster registry
     "Win32_Networking_Clustering",
     # BOOL, ERROR_SUCCESS, ERROR_NO_MORE_ITEMS, GetLastError, PWSTR, PCWSTR
     "Win32_Foundation",
+    # HKEY, REG_SZ, KEY_ALL_ACCESS — used by cluster registry lock
+    "Win32_System_Registry",
 ]
 
 [profile.release]

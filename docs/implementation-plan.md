@@ -34,16 +34,16 @@ impl Drop for RunLock {
 **ClusAPI additions needed**: `ClusterControl` to get/set cluster private properties (or use `SetClusterParameter` equivalent via `ClusterRegCreateKey` / `ClusterRegSetValue`).
 
 **Tasks**:
-- [ ] Add ClusAPI bindings for cluster registry read/write (`ClusterRegCreateKey`, `ClusterRegSetValue`, `ClusterRegQueryValue`) in `rs/src/clusapi.rs`
-- [ ] Implement `RunLock` struct with `acquire()` and `release()` in `rs/src/lock.rs`
-- [ ] Implement `Drop` for `RunLock` to auto-release on crash/panic
-- [ ] Add stale lock detection (>24hr) with warning and overwrite
-- [ ] Add `--force-unlock` CLI flag in `rs/src/cli.rs`
-- [ ] Integrate lock acquisition at start of `CauOrchestrator::run()` in `rs/src/orchestrator.rs`
-- [ ] Test: acquire lock, verify second acquire fails
-- [ ] Test: acquire lock, drop lock, verify re-acquire succeeds
-- [ ] Test: stale lock (timestamp >24hr) is overridden with warning
-- [ ] Test: `--force-unlock` clears existing lock
+- [x] Add ClusAPI bindings for cluster registry read/write (`ClusterRegCreateKey`, `ClusterRegSetValue`, `ClusterRegQueryValue`) in `rs/src/clusapi.rs`
+- [x] Implement `RunLock` struct with `acquire()` and `release()` in `rs/src/lock.rs`
+- [x] Implement `Drop` for `RunLock` to auto-release on crash/panic
+- [x] Add stale lock detection (>24hr) with warning and overwrite
+- [x] Add `--force-unlock` CLI flag in `rs/src/cli.rs`
+- [x] Integrate lock acquisition at start of `CauOrchestrator::run()` in `rs/src/orchestrator.rs`
+- [x] Test: LockInfo parse/encode roundtrip, stale detection, boundary cases (12 unit tests)
+- [ ] Test: acquire lock, verify second acquire fails (requires Windows cluster)
+- [ ] Test: acquire lock, drop lock, verify re-acquire succeeds (requires Windows cluster)
+- [ ] Test: `--force-unlock` clears existing lock (requires Windows cluster)
 
 ### 1.2 Reboot Confirmation via Boot Time (Gap #39)
 
@@ -62,18 +62,18 @@ pub struct BootTimeResult { pub last_boot_utc: String }
 ```
 
 **Tasks**:
-- [ ] Create `win-rpc/agent/src/handlers/boot_time.rs` with `BootTimeHandler`
-- [ ] Implement WMI query for `Win32_OperatingSystem.LastBootUpTime` (Windows impl)
-- [ ] Add non-Windows stub returning error
-- [ ] Register handler as `system.get_boot_time` in `handlers/mod.rs`
-- [ ] Add `BootTimeArgs` / `BootTimeResult` types to agent `handlers/types.rs` and `rs/src/types.rs`
-- [ ] Modify `RemoteNodeOps::reboot_and_wait()` to call `get_boot_time` before reboot
-- [ ] Modify post-reboot poll loop to compare `LastBootUpTime` instead of ping-only
-- [ ] Add fallback to ping-only if `get_boot_time` call fails (agent may not support it yet)
-- [ ] Test: handler returns valid ISO 8601 timestamp (Windows integration test)
-- [ ] Test: `reboot_and_wait` detects actual reboot (boot time changed)
-- [ ] Test: `reboot_and_wait` detects no-reboot (service restart only, boot time unchanged) and reports failure
-- [ ] Test: fallback to ping when handler is unavailable
+- [x] Create `win-rpc/agent/src/handlers/boot_time.rs` with `BootTimeHandler`
+- [x] Implement WMI query for `Win32_OperatingSystem.LastBootUpTime` (Windows impl)
+- [x] Add non-Windows stub returning error
+- [x] Register handler as `system.get_boot_time` in `handlers/mod.rs`
+- [x] Add `BootTimeArgs` / `BootTimeResult` types to agent `handlers/types.rs` and `rs/src/types.rs`
+- [x] Modify `RemoteNodeOps::reboot_and_wait()` to call `get_boot_time` before reboot
+- [x] Modify post-reboot poll loop to compare `LastBootUpTime` instead of ping-only (via `confirm_reboot()`)
+- [x] Add fallback to ping-only if `get_boot_time` call fails (agent may not support it yet)
+- [ ] Test: handler returns valid CIM_DATETIME timestamp (Windows integration test)
+- [ ] Test: `reboot_and_wait` detects actual reboot (boot time changed) — requires Windows cluster
+- [ ] Test: `reboot_and_wait` detects no-reboot (boot time unchanged) and reports failure — requires Windows cluster
+- [ ] Test: fallback to ping when handler is unavailable — requires Windows cluster
 
 ### 1.3 Storage Maintenance Mode Validation (Gap #20, #31)
 
@@ -87,22 +87,23 @@ pub struct BootTimeResult { pub last_boot_utc: String }
 - Retry for up to 60 seconds (storage may be temporarily rebuilding)
 
 **Tasks**:
-- [ ] Create `win-rpc/agent/src/handlers/maintenance.rs` with `ValidateMaintenanceHandler`
-- [ ] Implement WMI connection to `root\Microsoft\Windows\Storage` namespace
-- [ ] Query `MSFT_StorageScaleUnit` matching the local node name
-- [ ] Invoke `Maintenance` CIM method with `EnableMaintenanceMode=true, ValidateMaintenanceMode=true`
-- [ ] Return result: `{ safe: bool, return_value: i32, message: String }`
-- [ ] Add non-Windows stub returning error
-- [ ] Register handler as `storage.validate_maintenance` in `handlers/mod.rs`
-- [ ] Add `MaintenanceValidationArgs` / `MaintenanceValidationResult` types
-- [ ] Add pre-drain validation call in `orchestrator.rs` — call per node before batch drain
-- [ ] Add retry loop (up to 60s, 5s interval) for transient "rebuilding" responses
-- [ ] Abort batch if any node fails validation, log reason
-- [ ] Add `--skip-maintenance-check` CLI flag to bypass
-- [ ] Test: handler returns safe=true when storage is healthy (integration test)
-- [ ] Test: handler returns safe=false when storage can't tolerate node loss
-- [ ] Test: orchestrator aborts batch when validation fails
-- [ ] Test: orchestrator retries on transient failure, then succeeds
+- [x] Create `win-rpc/agent/src/handlers/maintenance.rs` with `ValidateMaintenanceHandler`
+- [x] Implement WMI connection to `root\Microsoft\Windows\Storage` namespace
+- [x] Query `MSFT_StorageScaleUnit` matching the local node name
+- [x] Invoke `EnableMaintenanceMode` CIM method with `ValidateOnly=true` (dry-run)
+- [x] Return result: `{ safe: bool, return_value: u32, message: String }`
+- [x] Add non-Windows stub returning error
+- [x] Register handler as `storage.validate_maintenance` in `handlers/mod.rs`
+- [x] Add `MaintenanceValidationArgs` / `MaintenanceValidationResult` types (agent + orchestrator)
+- [x] Add pre-drain validation call in `orchestrator.rs` — parallel per node before batch drain (Phase 0)
+- [x] Add retry loop (up to 60s, 5s interval) for transient "rebuilding" responses in `RemoteNodeOps::validate_maintenance()`
+- [x] Abort batch if any node fails validation, log reason
+- [x] Add `--skip-maintenance-check` CLI flag to bypass
+- [x] Handler errors treated as non-blocking (graceful degradation if agent doesn't support it)
+- [ ] Test: handler returns safe=true when storage is healthy (requires Windows S2D cluster)
+- [ ] Test: handler returns safe=false when storage can't tolerate node loss (requires Windows S2D cluster)
+- [ ] Test: orchestrator aborts batch when validation fails (requires Windows cluster)
+- [ ] Test: orchestrator retries on transient failure, then succeeds (requires Windows cluster)
 
 ### 1.4 Cluster State Snapshot and Validation (Gap #21, #22, #23, #24)
 
@@ -136,24 +137,29 @@ pub struct StateChange {
 **ClusAPI additions needed**: `ClusterOpenEnum` with `CLUSTER_ENUM_GROUP`, `CLUSTER_ENUM_NETWORK`; `GetClusterGroupState`, `GetClusterNetworkState`; CSV enumeration via `CLUSTER_ENUM_SHARED_VOLUME_RESOURCE`.
 
 **Tasks**:
-- [ ] Add ClusAPI bindings for group enumeration (`ClusterOpenEnum` with `CLUSTER_ENUM_GROUP`) in `rs/src/clusapi.rs`
-- [ ] Add ClusAPI bindings for network enumeration (`CLUSTER_ENUM_NETWORK`)
-- [ ] Add ClusAPI bindings for CSV/shared volume enumeration (`CLUSTER_ENUM_SHARED_VOLUME_RESOURCE`)
-- [ ] Add ClusAPI bindings for `GetClusterGroupState`, `OpenClusterGroup`, `CloseClusterGroup`
-- [ ] Add ClusAPI bindings for `GetClusterNetworkState`, `OpenClusterNetwork`, `CloseClusterNetwork`
-- [ ] Add non-Windows stubs for all new ClusAPI functions
-- [ ] Define `ClusterSnapshot`, `GroupState`, `CsvState`, `NetworkState`, `StateChange` structs in `rs/src/cluster_state.rs`
-- [ ] Implement `ClusterSnapshot::capture()` using ClusAPI enumeration
-- [ ] Implement `ClusterSnapshot::diff()` comparing two snapshots field-by-field
-- [ ] Classify diff changes as `Warning` (owner change) or `Critical` (count mismatch, state degraded, network down)
-- [ ] Integrate into `orchestrator.rs`: capture before batch drain, capture after batch resume
-- [ ] Log all state changes; abort on critical changes
-- [ ] Test: capture snapshot, verify correct group/CSV/network counts
-- [ ] Test: diff detects group owner change
-- [ ] Test: diff detects group count mismatch
-- [ ] Test: diff detects network state change
-- [ ] Test: diff returns empty for identical snapshots
-- [ ] Test: orchestrator warns on non-critical change, aborts on critical change
+- [x] Add ClusAPI bindings for group enumeration (`ClusterOpenEnum` with `CLUSTER_ENUM_GROUP`) in `rs/src/clusapi.rs`
+- [x] Add ClusAPI bindings for network enumeration (`CLUSTER_ENUM_NETWORK`)
+- [x] Add ClusAPI bindings for CSV/shared volume enumeration (`CLUSTER_ENUM_SHARED_VOLUME_RESOURCE`)
+- [x] Add ClusAPI bindings for `GetClusterGroupState`, `OpenClusterGroup`, `CloseClusterGroup`
+- [x] Add ClusAPI bindings for `GetClusterNetworkState`, `OpenClusterNetwork`, `CloseClusterNetwork`
+- [x] Add non-Windows stubs for all new ClusAPI functions
+- [x] Define `ClusterSnapshot`, `GroupState`, `NetworkState`, `StateChange` structs in `rs/src/cluster_state.rs`
+- [x] Implement `ClusterSnapshot::capture()` using ClusAPI enumeration
+- [x] Implement `ClusterSnapshot::diff()` comparing two snapshots field-by-field
+- [x] Classify diff changes as `Warning` (owner change) or `Critical` (count mismatch, state degraded, network down)
+- [x] Integrate into `orchestrator.rs`: capture before batch drain (Phase 0.5), capture after batch resume (Phase 4.5), diff and log changes
+- [x] Log all state changes; warn on critical changes (non-blocking — logged for operator review)
+- [x] Test: diff detects group owner change (unit test)
+- [x] Test: diff detects group count mismatch / disappeared (unit test)
+- [x] Test: diff detects network state change (unit test)
+- [x] Test: diff detects CSV disappeared (unit test)
+- [x] Test: diff returns empty for identical snapshots (unit test)
+- [x] Test: case-insensitive name matching (unit test)
+- [x] Test: multiple simultaneous changes (unit test)
+- [x] Test: StateChange Display formatting (unit test)
+- [x] Test: has_critical_changes with empty / warnings-only (unit test)
+- [ ] Test: capture snapshot returns correct counts (requires Windows cluster)
+- [ ] Test: orchestrator warns on non-critical change, logs critical change (requires Windows cluster)
 
 ### 1.5 Single-Node Cluster Handling (Gap #42)
 
@@ -167,13 +173,15 @@ pub struct StateChange {
 - No batch parallelism needed
 
 **Tasks**:
-- [ ] Add single-node detection in `CauOrchestrator::run()` after node enumeration
-- [ ] Implement simplified update path: install → reboot → wait → verify (no drain/resume)
-- [ ] Log warning about expected quorum loss during reboot
-- [ ] Skip batch sizing / quorum calculations for single-node
-- [ ] Test: single-node cluster skips drain and resume phases
-- [ ] Test: single-node cluster still installs updates and reboots
-- [ ] Test: multi-node cluster (>=2) follows normal path unchanged
+- [x] Add single-node detection in `CauOrchestrator::run()` after node enumeration — fast path returns before quorum/canary/batch logic
+- [x] Implement simplified update path via `update_single_node()`: install → reboot → wait (no drain/resume)
+- [x] Log warning about expected quorum loss during reboot
+- [x] Skip batch sizing / quorum calculations / canary / ordering for single-node
+- [x] `drain_succeeded` and `resume_succeeded` set to `true` (skipped — not needed)
+- [x] `duration_secs` tracked per-node in single-node path
+- [ ] Test: single-node cluster skips drain and resume phases (requires Windows cluster)
+- [ ] Test: single-node cluster still installs updates and reboots (requires Windows cluster)
+- [ ] Test: multi-node cluster (>=2) follows normal path unchanged (requires Windows cluster)
 
 ---
 
@@ -193,12 +201,14 @@ pub struct StateChange {
 - CLI flag `--skip-applicability-check` to bypass
 
 **Tasks**:
-- [ ] Add pre-flight scan of first node using `WuaUpdater::scan()` before canary/fleet phases
-- [ ] If scan returns 0 updates: log and return early with success report (0 nodes updated)
-- [ ] Add `--skip-applicability-check` CLI flag in `rs/src/cli.rs`
-- [ ] Test: orchestrator exits early when no updates available
-- [ ] Test: `--skip-applicability-check` bypasses the check
-- [ ] Test: orchestrator proceeds normally when updates are found
+- [x] Add pre-flight scan of first node using `WuaUpdater::scan()` before canary/fleet phases (Step 4.5)
+- [x] Add pre-flight scan in single-node path as well
+- [x] If scan returns 0 updates: log and return early with success report (0 nodes updated)
+- [x] Scan errors treated as non-blocking (warn and proceed) — agent may not support it yet
+- [x] Add `--skip-applicability-check` CLI flag in `rs/src/cli.rs`
+- [ ] Test: orchestrator exits early when no updates available (requires Windows cluster)
+- [ ] Test: `--skip-applicability-check` bypasses the check (requires Windows cluster)
+- [ ] Test: orchestrator proceeds normally when updates are found (requires Windows cluster)
 
 ### 2.2 Version Validation Post-Update (Gap #15)
 
@@ -216,18 +226,21 @@ pub struct OsVersionResult { pub version: String, pub build: String }
 ```
 
 **Tasks**:
-- [ ] Create `win-rpc/agent/src/handlers/os_version.rs` with `OsVersionHandler`
-- [ ] Implement WMI query for `Win32_OperatingSystem.Version` and `BuildNumber`
-- [ ] Add non-Windows stub
-- [ ] Register handler as `system.get_os_version` in `handlers/mod.rs`
-- [ ] Add `OsVersionArgs` / `OsVersionResult` types
-- [ ] Add `--target-version` CLI flag in `rs/src/cli.rs`
-- [ ] Call `system.get_os_version` before and after update phase in orchestrator
-- [ ] Compare post-update version against target; log mismatch as error
-- [ ] Include `os_version_before` and `os_version_after` in `NodeUpdateResult`
-- [ ] Test: handler returns valid version and build number
-- [ ] Test: orchestrator detects version mismatch after update
-- [ ] Test: orchestrator passes when version matches target
+- [x] Create `win-rpc/agent/src/handlers/os_version.rs` with `OsVersionHandler`
+- [x] Implement WMI query for `Win32_OperatingSystem.Version` and `BuildNumber`
+- [x] Add non-Windows stub
+- [x] Register handler as `system.get_os_version` in `handlers/mod.rs`
+- [x] Add `OsVersionArgs` / `OsVersionResult` types (agent `handlers/types.rs` + `rs/src/types.rs`)
+- [x] Add `RemoteNodeOps::get_os_version()` in `rs/src/remote.rs`
+- [x] Add `--target-version` CLI flag in `rs/src/cli.rs`
+- [x] Capture OS version before install (Phase 1.8 in batch, pre-install in single-node) — parallel per node
+- [x] Capture OS version after reboot (Phase 3.8 in batch, post-reboot in single-node) — parallel per node
+- [x] Compare post-update build number against `--target-version`; log mismatch as error
+- [x] Version query errors treated as non-blocking (warn and proceed)
+- [x] Include `os_version_before` and `os_version_after` in `NodeUpdateResult` (serialized in JSON report, skipped if None)
+- [ ] Test: handler returns valid version and build number (requires Windows)
+- [ ] Test: orchestrator detects version mismatch after update (requires Windows cluster)
+- [ ] Test: orchestrator passes when version matches target (requires Windows cluster)
 
 ### 2.3 Multi-Stage Drain with Escalation (Gap #25)
 
@@ -258,22 +271,27 @@ Stage 4: Last resort — kill cluster service
 ```
 
 **Tasks**:
-- [ ] Add ClusAPI bindings for `OpenClusterGroup`, `GetClusterGroupState`, `MoveClusterGroup` in `rs/src/clusapi.rs`
-- [ ] Add ClusAPI binding to enumerate groups owned by a specific node
-- [ ] Add non-Windows stubs for new ClusAPI functions
-- [ ] Refactor `ClusterOps::drain_node()` into multi-stage method
-- [ ] Implement Stage 1: normal drain with existing `PauseClusterNodeEx`
-- [ ] Implement Stage 2: extended timeout with force-drain flag, log stuck resources
-- [ ] Implement Stage 3: enumerate stuck groups, force-move each individually, log attempts
-- [ ] Implement Stage 4 (gated by `--force-drain`): stop clussvc via agent RPC, wait for failover
-- [ ] Add `--force-drain` CLI flag in `rs/src/cli.rs`
-- [ ] Add agent handler `system.stop_service` for stopping clussvc remotely (Phase 3.1 can reuse)
-- [ ] Test: normal drain succeeds at Stage 1, no escalation
-- [ ] Test: Stage 1 timeout triggers Stage 2 escalation
-- [ ] Test: Stage 2 timeout triggers Stage 3 (force-move individual groups)
-- [ ] Test: stuck group is force-moved successfully
-- [ ] Test: Stage 4 only triggers when `--force-drain` is set
-- [ ] Test: without `--force-drain`, Stage 3 failure returns error (no Stage 4)
+- [x] Add ClusAPI bindings for `MoveClusterGroup` in `rs/src/clusapi.rs` (`OpenClusterGroup` / `GetClusterGroupState` already existed from Phase 1.4)
+- [x] Add ClusAPI `groups_on_node()` helper — enumerates all groups, filters by owner node
+- [x] Add non-Windows stubs for `move_cluster_group` and `groups_on_node`
+- [x] Refactor `ClusterOps::drain_node()` into multi-stage method with `wait_for_paused()` helper
+- [x] Implement Stage 1: normal drain with existing `PauseClusterNodeEx`, wait up to `drain_timeout`
+- [x] Implement Stage 2: log stuck resources via `groups_on_node()`, extended wait (+50% timeout)
+- [x] Implement Stage 3: enumerate stuck groups, `MoveClusterGroup` each individually, wait 60s
+- [x] Implement Stage 4 (gated by `--force-drain`): stop clussvc via `system.stop_service` agent RPC, wait for Down/Paused (up to 120s)
+- [x] Add `--force-drain` CLI flag in `rs/src/cli.rs`
+- [x] Create `win-rpc/agent/src/handlers/stop_service.rs` with `StopServiceHandler` — SCM `ControlService(STOP)` with poll for STOPPED state
+- [x] Add `StopServiceArgs` / `StopServiceResult` types (agent + orchestrator)
+- [x] Add `RemoteNodeOps::stop_service()` in `rs/src/remote.rs`
+- [x] Register handler as `system.stop_service` in `handlers/mod.rs`
+- [x] Add `Win32_System_Services` feature to agent Cargo.toml
+- [x] Updated orchestrator `drain_node` call site to pass `force_drain` and `rpc` parameters
+- [ ] Test: normal drain succeeds at Stage 1, no escalation (requires Windows cluster)
+- [ ] Test: Stage 1 timeout triggers Stage 2 escalation (requires Windows cluster)
+- [ ] Test: Stage 2 timeout triggers Stage 3 force-move (requires Windows cluster)
+- [ ] Test: stuck group is force-moved successfully (requires Windows cluster)
+- [ ] Test: Stage 4 only triggers when `--force-drain` is set (requires Windows cluster)
+- [ ] Test: without `--force-drain`, Stage 3 failure returns DrainTimeout error (requires Windows cluster)
 
 ### 2.4 Extend S2D Wait Timeout (Gap #28)
 
@@ -286,11 +304,11 @@ Stage 4: Last resort — kill cluster service
 - Pass to `StorageHealth::wait_for_healthy()`
 
 **Tasks**:
-- [ ] Add `--storage-wait-timeout` CLI flag (default 3600, in seconds)
-- [ ] Pass configured timeout to all `StorageHealth::wait_for_healthy()` calls in orchestrator
-- [ ] Update pre-batch and post-drain storage waits to use the new timeout
-- [ ] Test: custom timeout value is propagated correctly
-- [ ] Test: default timeout is 3600s
+- [x] Add `--storage-wait-timeout` CLI flag (default 3600, in seconds) in `rs/src/cli.rs`
+- [x] Pass configured timeout to pre-batch `storage.wait_for_healthy()` call (was hardcoded 1800s)
+- [x] Pass configured timeout to post-drain S2D settle `storage.wait_for_healthy()` call (was hardcoded 900s)
+- [ ] Test: custom timeout value is propagated correctly (requires Windows cluster)
+- [ ] Test: default timeout is 3600s (requires Windows cluster)
 
 ### 2.5 Persistent Run State and Crash Recovery (Gap #35, #60)
 
@@ -331,25 +349,25 @@ impl RunState {
 **State file location**: `\\cluster\ClusterStorage$\CAU\run-state.json` (CSV path for cluster-wide access)
 
 **Tasks**:
-- [ ] Define `RunState`, `NodeRunState`, `RunPhase`, `NodeStatus` types in `rs/src/state.rs`
-- [ ] Implement `RunState::save()` with atomic write (write to `.tmp`, then rename)
-- [ ] Implement `RunState::load()` with JSON deserialization
-- [ ] Implement `RunState::pending_nodes()` and `RunState::failed_nodes()` helpers
-- [ ] Add `--state-dir` CLI flag for state file directory (default: current dir)
-- [ ] Add `--resume` CLI flag to continue from existing checkpoint
-- [ ] Add `--retry-failed` CLI flag to re-run only failed nodes from previous run
-- [ ] On run start: check for existing state file, offer resume or fresh start
-- [ ] After each batch: save checkpoint with updated node states
-- [ ] On clean completion: set phase to `Complete`, archive state file
-- [ ] On `--resume`: load state, filter to pending/failed nodes, continue from `current_batch`
-- [ ] On `--retry-failed`: load state, collect failed nodes into single retry batch
-- [ ] Test: save and load round-trip preserves all fields
-- [ ] Test: `pending_nodes()` returns correct subset
-- [ ] Test: `failed_nodes()` returns correct subset
-- [ ] Test: atomic save doesn't corrupt state on simulated crash (kill during write)
-- [ ] Test: `--resume` continues from correct batch
-- [ ] Test: `--retry-failed` only processes failed nodes
-- [ ] Test: fresh run ignores existing completed state file
+- [x] Define `RunState`, `NodeRunState`, `RunPhase`, `NodeStatus` types in `rs/src/state.rs`
+- [x] Implement `RunState::save()` with atomic write (write to `.tmp`, then rename)
+- [x] Implement `RunState::load()` with JSON deserialization
+- [x] Implement `RunState::pending_nodes()` and `RunState::failed_nodes()` helpers
+- [x] Add `--state-dir` CLI flag for state file directory (default: current dir)
+- [x] Add `--resume` CLI flag to continue from existing checkpoint
+- [x] Add `--retry-failed` CLI flag to re-run only failed nodes from previous run
+- [x] On run start: check for existing state file, offer resume or fresh start
+- [x] After each batch: save checkpoint with updated node states
+- [x] On clean completion: set phase to `Complete`, archive state file
+- [x] On `--resume`: load state, filter to pending/failed nodes, continue from `current_batch`
+- [x] On `--retry-failed`: load state, collect failed nodes into single retry batch
+- [x] Test: save and load round-trip preserves all fields
+- [x] Test: `pending_nodes()` returns correct subset
+- [x] Test: `failed_nodes()` returns correct subset
+- [ ] Test: atomic save doesn't corrupt state on simulated crash (kill during write) *(requires Windows cluster)*
+- [x] Test: `--resume` continues from correct batch *(unit: check_existing_resume_returns_state)*
+- [x] Test: `--retry-failed` only processes failed nodes *(unit: check_existing_retry_failed_on_complete)*
+- [x] Test: fresh run ignores existing completed state file *(unit: check_existing_complete_without_retry_starts_fresh)*
 
 ### 2.6 Pause/Resume Between Batches (Gap #59)
 
@@ -364,17 +382,17 @@ impl RunState {
 - Optional: `--maintenance-window-end "06:00"` — auto-pause if current time exceeds window
 
 **Tasks**:
-- [ ] Add `pause_requested` field to `RunState`
-- [ ] Add `--pause` CLI subcommand/flag: writes pause signal to state file
-- [ ] Add `--maintenance-window-end HH:MM` CLI flag for auto-pause
-- [ ] Check pause condition between batches in orchestrator loop
-- [ ] On pause: save checkpoint with `phase = Paused`, log status, exit 0
-- [ ] On `--resume` with paused state: clear pause flag, continue from next batch
-- [ ] Implement time-window check: if current time > window end, set pause flag
-- [ ] Test: `--pause` creates signal file, running orchestrator stops after current batch
-- [ ] Test: `--resume` after pause continues from correct batch
-- [ ] Test: `--maintenance-window-end` auto-pauses when time exceeds window
-- [ ] Test: orchestrator completes normally when no pause signal present
+- [x] Add `pause_requested` field to `RunState`
+- [x] Add `--pause` CLI subcommand/flag: writes pause signal to state file
+- [x] Add `--maintenance-window-end HH:MM` CLI flag for auto-pause
+- [x] Check pause condition between batches in orchestrator loop
+- [x] On pause: save checkpoint with `phase = Paused`, log status, exit 0
+- [x] On `--resume` with paused state: clear pause flag, continue from next batch
+- [x] Implement time-window check: if current time > window end, set pause flag
+- [x] Test: `--pause` creates signal file, running orchestrator stops after current batch *(unit: pause_signal_roundtrip)*
+- [x] Test: `--resume` after pause continues from correct batch *(unit: check_existing_resume_paused_returns_state)*
+- [x] Test: `--maintenance-window-end` auto-pauses when time exceeds window *(unit: maintenance_window_past/future/invalid)*
+- [x] Test: orchestrator completes normally when no pause signal present *(unit: no_pause_when_no_signal_and_no_window)*
 
 ---
 

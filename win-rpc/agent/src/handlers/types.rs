@@ -81,6 +81,62 @@ pub struct StorageCheckResult {
     pub details: Vec<String>,
 }
 
+// ---- Boot time types ----
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BootTimeArgs {}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BootTimeResult {
+    /// CIM_DATETIME format: "yyyyMMddHHmmss.ffffff±UUU"
+    /// Lexicographic comparison is safe for ordering.
+    pub last_boot_time: String,
+}
+
+// ---- Storage maintenance validation types ----
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MaintenanceValidationArgs {
+    /// Node name to validate (used to find the MSFT_StorageScaleUnit).
+    pub node_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MaintenanceValidationResult {
+    /// True if S2D can safely tolerate losing this node.
+    pub safe: bool,
+    /// CIM method return value (0 = OK).
+    pub return_value: u32,
+    /// Human-readable detail.
+    pub message: String,
+}
+
+// ---- OS version types ----
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OsVersionArgs {}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OsVersionResult {
+    /// e.g. "10.0.20348"
+    pub version: String,
+    /// e.g. "20348"
+    pub build: String,
+}
+
+// ---- Service control types ----
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StopServiceArgs {
+    pub service_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StopServiceResult {
+    pub stopped: bool,
+    pub message: String,
+}
+
 // ---- Reboot types ----
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

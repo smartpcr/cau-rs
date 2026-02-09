@@ -30,6 +30,10 @@ pub struct Cli {
     #[arg(long)]
     pub no_storage_check: bool,
 
+    /// Max seconds to wait for S2D storage to become healthy (pre-batch and post-drain)
+    #[arg(long, default_value = "3600")]
+    pub storage_wait_timeout: u64,
+
     /// Don't failback cluster roles after resume
     #[arg(long)]
     pub no_failback: bool,
@@ -69,4 +73,44 @@ pub struct Cli {
     /// Port of the win-rpc agent on each node
     #[arg(long, default_value = "50051")]
     pub rpc_port: u16,
+
+    /// Skip S2D maintenance mode validation before drain
+    #[arg(long)]
+    pub skip_maintenance_check: bool,
+
+    /// Allow Stage 4 drain escalation (stop clussvc) as last resort
+    #[arg(long)]
+    pub force_drain: bool,
+
+    /// Skip pre-flight update applicability check
+    #[arg(long)]
+    pub skip_applicability_check: bool,
+
+    /// Expected OS build number after update (e.g. "20348"). Mismatch is logged as error.
+    #[arg(long)]
+    pub target_version: Option<String>,
+
+    /// Force-remove an existing CAU run lock (use if a previous run crashed)
+    #[arg(long)]
+    pub force_unlock: bool,
+
+    /// Directory for run state checkpoint files (default: current directory)
+    #[arg(long, default_value = ".")]
+    pub state_dir: String,
+
+    /// Resume a previous interrupted run from its last checkpoint
+    #[arg(long)]
+    pub resume: bool,
+
+    /// Re-run only the failed nodes from the previous run
+    #[arg(long)]
+    pub retry_failed: bool,
+
+    /// Signal a running orchestrator to pause after the current batch completes
+    #[arg(long)]
+    pub pause: bool,
+
+    /// Auto-pause if current time exceeds this maintenance window end (HH:MM, 24h local time)
+    #[arg(long)]
+    pub maintenance_window_end: Option<String>,
 }

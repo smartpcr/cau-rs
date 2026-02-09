@@ -24,10 +24,13 @@
 mod cli;
 mod clusapi;
 mod cluster;
+mod cluster_state;
 mod error;
+mod lock;
 mod orchestrator;
 mod remote;
 mod rpc;
+mod state;
 mod storage;
 mod types;
 mod util;
@@ -38,6 +41,7 @@ use clap::Parser;
 use log::info;
 
 use cli::Cli;
+use lock::RunLock;
 use orchestrator::CauOrchestrator;
 use rpc::BlockingRpcClient;
 
@@ -47,6 +51,19 @@ fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+
+    // Handle --force-unlock before anything else.
+    if cli.force_unlock {
+        RunLock::force_unlock(&cli.cluster)?;
+        return Ok(());
+    }
+
+    // Handle --pause: write a pause signal file and exit.
+    if cli.pause {
+        let state_dir = std::path::Path::new(&cli.state_dir);
+        state::RunState::request_pause(state_dir, &cli.cluster)?;
+        return Ok(());
+    }
 
     info!("cluster-aware-updater v0.3.0");
     info!(

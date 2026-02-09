@@ -60,7 +60,7 @@ pub struct UpdateInstallResult {
     pub reboot_required: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeUpdateResult {
     pub node_name: String,
     pub drain_succeeded: bool,
@@ -71,6 +71,10 @@ pub struct NodeUpdateResult {
     pub error: Option<String>,
     pub duration_secs: f64,
     pub attempts: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub os_version_before: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub os_version_after: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -119,6 +123,46 @@ pub struct StorageCheckArgs {
 pub struct StorageCheckResult {
     pub healthy: bool,
     pub details: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct BootTimeArgs {}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct BootTimeResult {
+    pub last_boot_time: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MaintenanceValidationArgs {
+    pub node_name: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MaintenanceValidationResult {
+    pub safe: bool,
+    pub return_value: u32,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OsVersionArgs {}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OsVersionResult {
+    pub version: String,
+    pub build: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct StopServiceArgs {
+    pub service_name: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct StopServiceResult {
+    pub stopped: bool,
+    pub message: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

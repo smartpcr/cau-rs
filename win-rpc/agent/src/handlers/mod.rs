@@ -1,9 +1,13 @@
-//! Agent-side RPC handlers for WUA, health, storage, and reboot operations.
+//! Agent-side RPC handlers for WUA, health, storage, reboot, and boot-time operations.
 
+mod boot_time;
 #[cfg(windows)]
 mod com_helper;
 mod health;
+mod maintenance;
+mod os_version;
 mod reboot;
+mod stop_service;
 mod storage;
 pub mod types;
 mod wua;
@@ -26,5 +30,20 @@ pub async fn register_all_handlers(registry: &FunctionRegistry) {
         .await;
     registry
         .register("system.reboot", reboot::RebootHandler)
+        .await;
+    registry
+        .register("system.get_boot_time", boot_time::BootTimeHandler)
+        .await;
+    registry
+        .register(
+            "storage.validate_maintenance",
+            maintenance::ValidateMaintenanceHandler,
+        )
+        .await;
+    registry
+        .register("system.get_os_version", os_version::OsVersionHandler)
+        .await;
+    registry
+        .register("system.stop_service", stop_service::StopServiceHandler)
         .await;
 }
