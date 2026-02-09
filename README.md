@@ -24,19 +24,19 @@ companion gRPC agent for remote node operations.
 ## Architecture
 
 ```
-┌──────────────────────────────────────────────────────────┐
-│                    Orchestrator (rs/)                      │
+┌───────────────────────────────────────────────────────────┐
+│                    Orchestrator (rs/)                     │
 │  quorum math · batching · canary · state · reporting      │
-├───────────────┬──────────────────────────────────────────┤
+├───────────────┬───────────────────────────────────────────┤
 │  ClusAPI FFI  │         win-rpc gRPC client               │
-│  (windows-rs) │         (tonic + connection pool)          │
+│  (windows-rs) │         (tonic + connection pool)         │
 └───────┬───────┴────────────────┬─────────────────────────┘
         │                        │ gRPC (port 50051)
         ▼                        ▼
-   clusapi.dll          ┌─────────────────────────┐
+   clusapi.dll          ┌──────────────────────────┐
    (drain/resume/       │   Win-RPC Agent (per     │
     enumerate/lock)     │   node, win-rpc/agent)   │
-                        ├─────────────────────────┤
+                        ├──────────────────────────┤
                         │  Handlers:               │
                         │   scan/install (WUA COM) │
                         │   reboot · boot_time     │
@@ -46,7 +46,7 @@ companion gRPC agent for remote node operations.
                         │   rolling_upgrade        │
                         │   cluster_admin          │
                         │   firewall · bitlocker   │
-                        └─────────────────────────┘
+                        └──────────────────────────┘
 ```
 
 ### Component Breakdown

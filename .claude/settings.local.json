@@ -14,7 +14,15 @@
       "Bash(PROTOC=/tmp/protoc/bin/protoc cargo test:*)",
       "Bash(export PATH=\"/home/xiaodoli/.local/bin:$PATH\")",
       "Bash(cargo tree:*)",
-      "Bash(cargo build:*)"
+      "Bash(cargo build:*)",
+      "Bash(git add:*)",
+      "Bash(git commit -m \"$\\(cat <<''EOF''\nAdd structured JSON-line event logging \\(Phase 4.1\\)\n\nIntroduce a parallel event system that emits structured events to a\n.jsonl file alongside existing log output. Adds EventBus with pluggable\nsinks \\(JsonFile, Stderr, Composite\\), --event-log CLI flag, and emit\ncalls at 16 orchestrator milestones \\(run, batch, drain, install, reboot,\nresume, storage, canary, pause, and error events\\).\n\nCo-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>\nEOF\n\\)\")",
+      "Bash(python3:*)",
+      "Bash(perl:*)",
+      "Bash(for linenum in 789 796 805 971 1060)",
+      "Bash(do:*)",
+      "Bash(done)",
+      "Bash(git commit:*)"
     ]
   }
 }
