@@ -27,6 +27,7 @@ mod cluster;
 mod cluster_state;
 mod error;
 mod error_classifier;
+mod events;
 mod lock;
 mod os_upgrade;
 mod orchestrator;
@@ -41,8 +42,10 @@ mod wua;
 use anyhow::Result;
 use clap::Parser;
 use log::info;
+use std::sync::Arc;
 
 use cli::Cli;
+use events::{EventBus, JsonFileEventSink};
 use lock::RunLock;
 use orchestrator::CauOrchestrator;
 use rpc::BlockingRpcClient;
@@ -93,7 +96,18 @@ fn main() -> Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
     let rpc = BlockingRpcClient::new(runtime.handle().clone(), cli.rpc_port)?;
 
-    let orchestrator = CauOrchestrator::new(cli, rpc);
+    // Set up structured event logging.
+    let run_id = format!("cau-{:x}", chrono::Utc::now().timestamp_millis());
+    let mut event_bus = EventBus::new(&run_id);
+    if let Some(ref path) = cli.event_log {
+        let sink = JsonFileEventSink::new(path)
+            .map_err(|e| anyhow::anyhow!("Failed to open event log '{}': {}", path, e))?;
+        event_bus.add_sink(Box::new(sink));
+        info!("[Events] Structured event log: {}", path);
+    }
+    let events = Arc::new(event_bus);
+
+    let orchestrator = CauOrchestrator::new(cli, rpc, events);
     let report = orchestrator.run()?;
 
     std::process::exit(if report.failed_nodes > 0 { 1 } else { 0 });

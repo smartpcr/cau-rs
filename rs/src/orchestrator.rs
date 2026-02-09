@@ -3,6 +3,7 @@ use crate::cluster::ClusterOps;
 use crate::cluster_state::{self, ClusterSnapshot};
 use crate::error::CauError;
 use crate::error_classifier::{self, ErrorCategory};
+use crate::events::{EventBus, EventLevel};
 use crate::lock::RunLock;
 use crate::os_upgrade;
 use crate::remote::RemoteNodeOps;
@@ -15,6 +16,7 @@ use crate::wua::WuaUpdater;
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use log::{error, info, warn};
+use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -25,12 +27,13 @@ pub struct CauOrchestrator {
     cli: Cli,
     cluster: ClusterOps,
     rpc: BlockingRpcClient,
+    events: Arc<EventBus>,
 }
 
 impl CauOrchestrator {
-    pub fn new(cli: Cli, rpc: BlockingRpcClient) -> Self {
+    pub fn new(cli: Cli, rpc: BlockingRpcClient, events: Arc<EventBus>) -> Self {
         let cluster = ClusterOps::new(&cli.cluster);
-        Self { cli, cluster, rpc }
+        Self { cli, cluster, rpc, events }
     }
 
     /// Execute the full CAU run: enumerate -> canary -> fleet batches -> report.
@@ -68,11 +71,22 @@ impl CauOrchestrator {
             bail!("No online nodes found in cluster '{}'", self.cli.cluster);
         }
 
+        self.events.emit(EventLevel::Info, "run.started", None,
+            &format!("CAU run started on cluster '{}' with {} node(s)", self.cli.cluster, total_nodes),
+            json!({
+                "cluster": self.cli.cluster,
+                "total_nodes": total_nodes,
+                "node_list": all_nodes,
+            }));
+
         // ---- Pre-flight: Agent reachability check ----
         if !self.cli.skip_reachability_check {
             info!("[Pre-flight] Pinging win-rpc agents on {} node(s)...", all_nodes.len());
             let unreachable = preflight_reachability_check(&all_nodes, &self.rpc);
             if !unreachable.is_empty() {
+                self.events.emit(EventLevel::Error, "preflight.reachability", None,
+                    &format!("{} node(s) unreachable", unreachable.len()),
+                    json!({"unreachable_nodes": unreachable}));
                 error!(
                     "[Pre-flight] {} node(s) unreachable: {} — \
                      check that the win-rpc agent is running and firewall port {} is open",
@@ -288,7 +302,11 @@ impl CauOrchestrator {
 
         if !self.cli.no_storage_check {
             info!("[Pre-flight] Checking S2D storage health...");
-            if !storage.is_healthy()? {
+            let healthy = storage.is_healthy()?;
+            self.events.emit(EventLevel::Info, "storage.check", None,
+                &format!("Pre-flight storage health: {}", if healthy { "healthy" } else { "unhealthy" }),
+                json!({"healthy": healthy, "target_node": storage_target}));
+            if !healthy {
                 return Err(CauError::StorageUnhealthy.into());
             }
         }
@@ -370,6 +388,9 @@ impl CauOrchestrator {
                 "[Canary] Bake period: {}m — monitoring for issues...",
                 self.cli.bake_time
             );
+            self.events.emit(EventLevel::Info, "canary.bake_started", None,
+                &format!("Canary bake started ({}m)", self.cli.bake_time),
+                json!({"duration_mins": self.cli.bake_time, "canary_nodes": canary_nodes}));
             let bake_start = Utc::now();
             let bake_deadline = Instant::now() + bake_duration;
             let remote = RemoteNodeOps::new(self.rpc.clone());
@@ -421,6 +442,9 @@ impl CauOrchestrator {
                 );
             }
 
+            self.events.emit(EventLevel::Info, "canary.bake_completed", None,
+                "Canary bake completed — healthy",
+                json!({"healthy": true}));
             info!("[Canary] Bake completed — proceeding with fleet.");
         }
 
@@ -450,19 +474,38 @@ impl CauOrchestrator {
                 batches.len(),
                 batch.join(", ")
             );
+            self.events.emit(EventLevel::Info, "batch.started", None,
+                &format!("Batch {}/{} started", i + 1, batches.len()),
+                json!({"batch_number": i + 1, "total_batches": batches.len(), "nodes": batch}));
 
             // Pre-batch storage gate
-            if !self.cli.no_storage_check
-                && !storage.wait_for_healthy(Duration::from_secs(self.cli.storage_wait_timeout), Duration::from_secs(30))?
-            {
-                error!("[ABORT] Storage unhealthy before batch {} — stopping", i + 1);
-                break;
+            if !self.cli.no_storage_check {
+                let storage_ok = storage.wait_for_healthy(Duration::from_secs(self.cli.storage_wait_timeout), Duration::from_secs(30))?;
+                self.events.emit(EventLevel::Info, "storage.check", None,
+                    &format!("Pre-batch storage health: {}", if storage_ok { "healthy" } else { "unhealthy" }),
+                    json!({"healthy": storage_ok, "target_node": &storage_target}));
+                if !storage_ok {
+                    error!("[ABORT] Storage unhealthy before batch {} — stopping", i + 1);
+                    break;
+                }
             }
 
             let batch_results = self.update_batch(batch)?;
             let batch_failed = batch_results
                 .iter()
                 .any(|r| !r.update_succeeded || !r.resume_succeeded);
+
+            {
+                let succeeded: Vec<&str> = batch_results.iter()
+                    .filter(|r| r.update_succeeded && r.resume_succeeded)
+                    .map(|r| r.node_name.as_str()).collect();
+                let failed: Vec<&str> = batch_results.iter()
+                    .filter(|r| !r.update_succeeded || !r.resume_succeeded)
+                    .map(|r| r.node_name.as_str()).collect();
+                self.events.emit(EventLevel::Info, "batch.completed", None,
+                    &format!("Batch {}/{} completed", i + 1, batches.len()),
+                    json!({"batch_number": i + 1, "succeeded": succeeded, "failed": failed}));
+            }
 
             // Checkpoint: update run state with batch results
             for r in &batch_results {
@@ -495,6 +538,9 @@ impl CauOrchestrator {
                     } else {
                         "maintenance window expired"
                     };
+                    self.events.emit(EventLevel::Info, "run.paused", None,
+                        &format!("Run paused after batch {}/{}", i + 1, batches.len()),
+                        json!({"reason": reason, "batch_number": i + 1}));
                     info!(
                         "[Pause] Pausing after batch {}/{} ({}) — use --resume to continue",
                         i + 1,
@@ -652,6 +698,9 @@ impl CauOrchestrator {
 
         // ==== Phase 1: Parallel drain ====
         info!("[Batch] Phase 1: Draining {} node(s)...", nodes.len());
+        self.events.emit(EventLevel::Info, "node.drain_started", None,
+            &format!("Draining {} node(s)", nodes.len()),
+            json!({"nodes": nodes, "timeout_secs": drain_timeout.as_secs()}));
         let drain_results: Vec<(String, Result<()>)> =
             parallel_map(nodes, {
                 let cn = cluster_name.clone();
@@ -667,6 +716,16 @@ impl CauOrchestrator {
                     (node, result)
                 }
             });
+
+        // Emit drain completed event
+        {
+            let ok: Vec<&str> = drain_results.iter().filter(|(_, r)| r.is_ok()).map(|(n, _)| n.as_str()).collect();
+            let failed: Vec<&str> = drain_results.iter().filter(|(_, r)| r.is_err()).map(|(n, _)| n.as_str()).collect();
+            let level = if failed.is_empty() { EventLevel::Info } else { EventLevel::Error };
+            self.events.emit(level, "node.drain_completed", None,
+                &format!("Drain completed: {} ok, {} failed", ok.len(), failed.len()),
+                json!({"ok": ok, "failed": failed}));
+        }
 
         // If any drain failed, roll back and abort the batch
         let any_drain_failed = drain_results.iter().any(|(_, r)| r.is_err());
@@ -796,6 +855,9 @@ impl CauOrchestrator {
                 nodes.len(),
                 iso_path
             );
+            self.events.emit(EventLevel::Info, "node.install_started", None,
+                &format!("Rolling OS upgrade on {} node(s)", nodes.len()),
+                json!({"nodes": nodes, "iso_path": iso_path}));
             let upgrade_results: Vec<(String, bool, bool)> = parallel_map(nodes, {
                 let rpc = rpc.clone();
                 let iso = iso_path.clone();
@@ -850,6 +912,9 @@ impl CauOrchestrator {
                 nodes.len(),
                 max_retries
             );
+            self.events.emit(EventLevel::Info, "node.install_started", None,
+                &format!("Installing updates on {} node(s)", nodes.len()),
+                json!({"nodes": nodes, "max_retries": max_retries}));
             update_results = parallel_map(nodes, {
                 let q = query.clone();
                 let rpc = rpc.clone();
@@ -976,6 +1041,12 @@ impl CauOrchestrator {
 
             // ==== Phase 3: Parallel reboot ====
             reboot_results = if any_reboot {
+                let needs_reboot_nodes: Vec<&str> = update_results.iter()
+                    .filter(|(_, updates, _)| updates.iter().any(|u| u.reboot_required))
+                    .map(|(n, _, _)| n.as_str()).collect();
+                self.events.emit(EventLevel::Info, "node.reboot_started", None,
+                    &format!("Rebooting {} node(s)", needs_reboot_nodes.len()),
+                    json!({"nodes": needs_reboot_nodes}));
                 info!("[Batch] Phase 3: Rebooting node(s)...");
                 let results: Vec<(String, bool)> = parallel_map(nodes, {
                     let um = update_results
@@ -1009,6 +1080,27 @@ impl CauOrchestrator {
                 stabilization.as_secs_f64()
             );
             thread::sleep(stabilization);
+        }
+
+        // Emit install_completed event
+        {
+            let per_node: Vec<serde_json::Value> = update_results.iter().map(|(n, updates, attempts)| {
+                let ok = updates.is_empty() || updates.iter().all(|u| u.result_code.is_success());
+                json!({"node": n, "success": ok, "update_count": updates.len(), "attempts": attempts})
+            }).collect();
+            self.events.emit(EventLevel::Info, "node.install_completed", None,
+                &format!("Install completed on {} node(s)", nodes.len()),
+                json!({"results": per_node}));
+        }
+
+        // Emit reboot_completed event
+        {
+            let ok: Vec<&str> = reboot_results.iter().filter(|(_, v)| **v).map(|(n, _)| n.as_str()).collect();
+            let failed: Vec<&str> = reboot_results.iter().filter(|(_, v)| !**v).map(|(n, _)| n.as_str()).collect();
+            let level = if failed.is_empty() { EventLevel::Info } else { EventLevel::Error };
+            self.events.emit(level, "node.reboot_completed", None,
+                &format!("Reboot completed: {} ok, {} failed", ok.len(), failed.len()),
+                json!({"ok": ok, "failed": failed}));
         }
 
         // Index update results for quick lookup
@@ -1050,6 +1142,9 @@ impl CauOrchestrator {
 
         // ==== Phase 4: Parallel resume ====
         info!("[Batch] Phase 4: Resuming {} node(s)...", nodes.len());
+        self.events.emit(EventLevel::Info, "node.resume_started", None,
+            &format!("Resuming {} node(s)", nodes.len()),
+            json!({"nodes": nodes}));
         let resume_results: Vec<(String, bool)> = parallel_map(nodes, {
             let cn = cluster_name.clone();
             move |node| {
@@ -1062,6 +1157,16 @@ impl CauOrchestrator {
             .iter()
             .map(|(n, ok)| (n.as_str(), *ok))
             .collect();
+
+        // Emit resume_completed event
+        {
+            let ok: Vec<&str> = resume_results.iter().filter(|(_, v)| *v).map(|(n, _)| n.as_str()).collect();
+            let failed: Vec<&str> = resume_results.iter().filter(|(_, v)| !*v).map(|(n, _)| n.as_str()).collect();
+            let level = if failed.is_empty() { EventLevel::Info } else { EventLevel::Error };
+            self.events.emit(level, "node.resume_completed", None,
+                &format!("Resume completed: {} ok, {} failed", ok.len(), failed.len()),
+                json!({"ok": ok, "failed": failed}));
+        }
 
         // ==== Phase 4.5: Post-resume cluster state validation ====
         if let Some(ref pre) = pre_snapshot {
@@ -1114,16 +1219,22 @@ impl CauOrchestrator {
                     };
                     let cat = error_classifier::classify(&msg, &ctx);
                     let rem = error_classifier::remediation(&cat).to_string();
+                    self.events.emit(EventLevel::Error, "error", Some(node), &msg,
+                        json!({"phase": "install", "node": node, "error_category": format!("{:?}", cat)}));
                     (Some(msg), Some(cat), Some(rem))
                 } else if !reboot_ok {
                     let msg = format!("Node '{}' did not return after reboot", node);
                     let cat = ErrorCategory::RebootHang;
                     let rem = error_classifier::remediation(&cat).to_string();
+                    self.events.emit(EventLevel::Error, "error", Some(node), &msg,
+                        json!({"phase": "reboot", "node": node, "error_category": "RebootHang"}));
                     (Some(msg), Some(cat), Some(rem))
                 } else if !resume_ok {
                     let msg = format!("Failed to resume node '{}'", node);
                     let cat = classify_error(&msg, "resume", node);
                     let rem = error_classifier::remediation(&cat).to_string();
+                    self.events.emit(EventLevel::Error, "error", Some(node), &msg,
+                        json!({"phase": "resume", "node": node, "error_category": format!("{:?}", cat)}));
                     (Some(msg), Some(cat), Some(rem))
                 } else {
                     (None, None, None)
@@ -1389,6 +1500,15 @@ impl CauOrchestrator {
             .filter(|r| !r.update_succeeded || !r.resume_succeeded)
             .count();
         let skipped = total_nodes - results.len();
+
+        self.events.emit(EventLevel::Info, "run.completed", None,
+            &format!("CAU run completed: {} succeeded, {} failed, {} skipped", succeeded, failed, skipped),
+            json!({
+                "duration_secs": duration.as_secs_f64(),
+                "succeeded": succeeded,
+                "failed": failed,
+                "skipped": skipped,
+            }));
 
         let separator = "=".repeat(65);
         info!("");

@@ -138,4 +138,8 @@ pub struct Cli {
     /// Skip pre-flight agent reachability check (ping all nodes before starting)
     #[arg(long)]
     pub skip_reachability_check: bool,
+
+    /// Write structured JSON-line events to this file path
+    #[arg(long)]
+    pub event_log: Option<String>,
 }
