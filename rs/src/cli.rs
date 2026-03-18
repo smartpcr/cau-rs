@@ -146,4 +146,24 @@ pub struct Cli {
     /// Expose progress API on localhost at this port (0 = disabled)
     #[arg(long, default_value = "0")]
     pub progress_port: u16,
+
+    /// Recover from a stuck/crashed CAU run: resume paused nodes, clear lock, archive state.
+    #[arg(long)]
+    pub force_recovery: bool,
+
+    /// Disable Windows Event Log (ETW) event emission
+    #[arg(long)]
+    pub no_etw: bool,
+
+    /// Auto-configure firewall rules on all nodes during pre-flight (opens RPC agent port)
+    #[arg(long)]
+    pub configure_firewall: bool,
+
+    /// Create a CAU cluster resource for high-availability coordination
+    #[arg(long)]
+    pub create_cau_role: bool,
+
+    /// Remove an existing CAU cluster resource
+    #[arg(long)]
+    pub remove_cau_role: bool,
 }

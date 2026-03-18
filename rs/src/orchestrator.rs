@@ -67,6 +67,101 @@ impl CauOrchestrator {
         }
     }
 
+    /// Force-recover from a stuck/crashed CAU run.
+    ///
+    /// Enumerates all nodes, resumes any that are paused, clears the run lock,
+    /// and archives the stale state file.
+    pub fn force_recovery(&self) -> Result<()> {
+        let separator = "=".repeat(65);
+        info!("{}", separator);
+        info!("  CAU Force Recovery — Cluster: {}", self.cli.cluster);
+        info!("{}", separator);
+
+        self.events.emit(
+            EventLevel::Info,
+            "run.force_recovery",
+            None,
+            &format!("Force recovery started on cluster '{}'", self.cli.cluster),
+            json!({"cluster": self.cli.cluster}),
+        );
+
+        // Step 1: Enumerate all nodes (not just Up nodes — we want Paused ones too)
+        let all_nodes = self.cluster.enumerate_nodes()?;
+        info!("[Recovery] Found {} node(s): {}", all_nodes.len(), all_nodes.join(", "));
+
+        // Step 2: Resume any paused nodes
+        let mut resumed = Vec::new();
+        let mut resume_errors = Vec::new();
+        for node in &all_nodes {
+            match self.cluster.get_node_state_str(node) {
+                Ok("Paused") => {
+                    info!("[Recovery] Node '{}' is Paused — resuming...", node);
+                    match self.cluster.resume_node(node, !self.cli.no_failback) {
+                        Ok(()) => {
+                            info!("[Recovery] Successfully resumed '{}'", node);
+                            resumed.push(node.clone());
+                        }
+                        Err(e) => {
+                            error!("[Recovery] Failed to resume '{}': {:#}", node, e);
+                            resume_errors.push((node.clone(), format!("{:#}", e)));
+                        }
+                    }
+                }
+                Ok(state) => {
+                    info!("[Recovery] Node '{}' is {} — no action needed", node, state);
+                }
+                Err(e) => {
+                    warn!("[Recovery] Could not query state of '{}': {:#}", node, e);
+                }
+            }
+        }
+
+        // Step 3: Clear stale run lock
+        info!("[Recovery] Clearing run lock...");
+        RunLock::force_unlock(&self.cli.cluster)?;
+
+        // Step 4: Archive any existing state file
+        let state_dir = std::path::PathBuf::from(&self.cli.state_dir);
+        let state_path = RunState::file_path(&state_dir, &self.cli.cluster);
+        if state_path.exists() {
+            let recovered_path = state_path.with_extension("recovered.json");
+            std::fs::rename(&state_path, &recovered_path)
+                .with_context(|| format!("Archiving state file {:?}", state_path))?;
+            info!("[Recovery] Archived state file to {:?}", recovered_path);
+        }
+
+        // Summary
+        info!("{}", separator);
+        info!("[Recovery] Complete:");
+        info!("  Nodes resumed: {}", if resumed.is_empty() { "none".to_string() } else { resumed.join(", ") });
+        if !resume_errors.is_empty() {
+            error!("  Resume failures: {}", resume_errors.iter().map(|(n, e)| format!("{}: {}", n, e)).collect::<Vec<_>>().join("; "));
+        }
+        info!("  Run lock: cleared");
+        info!("  State file: archived");
+        info!("{}", separator);
+
+        self.events.emit(
+            EventLevel::Info,
+            "run.force_recovery_complete",
+            None,
+            &format!("Force recovery complete: {} node(s) resumed", resumed.len()),
+            json!({
+                "resumed_nodes": resumed,
+                "resume_errors": resume_errors.iter().map(|(n, e)| json!({"node": n, "error": e})).collect::<Vec<_>>(),
+            }),
+        );
+
+        if !resume_errors.is_empty() {
+            bail!(
+                "Recovery completed with {} resume failure(s). Manual intervention may be needed.",
+                resume_errors.len()
+            );
+        }
+
+        Ok(())
+    }
+
     /// Execute the full CAU run: enumerate -> canary -> fleet batches -> report.
     pub fn run(&self) -> Result<CauRunReport> {
         let start_time = Utc::now();
@@ -109,6 +204,18 @@ impl CauOrchestrator {
                 "total_nodes": total_nodes,
                 "node_list": all_nodes,
             }));
+
+        // ---- Pre-flight: Firewall auto-configuration (opt-in) ----
+        if self.cli.configure_firewall {
+            info!("[Pre-flight] Configuring firewall rules on {} node(s)...", all_nodes.len());
+            let remote = RemoteNodeOps::new(&self.rpc);
+            for node in &all_nodes {
+                match remote.configure_firewall(node, self.cli.rpc_port) {
+                    Ok(_) => info!("[Pre-flight] Firewall configured on '{}'", node),
+                    Err(e) => warn!("[Pre-flight] Firewall config failed on '{}': {:#}", node, e),
+                }
+            }
+        }
 
         // ---- Pre-flight: Agent reachability check ----
         if !self.cli.skip_reachability_check {
@@ -500,6 +607,24 @@ impl CauOrchestrator {
         info!("{}", separator);
 
         for (i, batch) in batches.iter().enumerate() {
+            // ---- Role move detection (Gap #37) ----
+            // If a CAU cluster role exists, verify we still own it.
+            let cau_role = crate::cau_role::CauRole::new(&self.cli.cluster);
+            if let Ok(false) = cau_role.is_local() {
+                let owner = cau_role.get_owner().unwrap_or(None).unwrap_or_else(|| "unknown".to_string());
+                warn!(
+                    "[ABORT] CAU role has moved to '{}' — another node is now the coordinator. \
+                     Saving state and stopping.",
+                    owner
+                );
+                self.events.emit(EventLevel::Warn, "run.role_moved", None,
+                    &format!("CAU role moved to '{}', aborting", owner),
+                    json!({"new_owner": owner}));
+                run_state.phase = RunPhase::Paused;
+                let _ = run_state.save(&state_path);
+                break;
+            }
+
             run_state.current_batch = i + 1;
             info!(
                 "\n--- Batch {}/{}: [{}] ---",

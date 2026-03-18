@@ -32,6 +32,8 @@ features = [
     "Win32_Foundation",
     # HKEY, REG_SZ, KEY_ALL_ACCESS — used by cluster registry lock
     "Win32_System_Registry",
+    # ReportEventW, RegisterEventSourceW — ETW event logging
+    "Win32_System_EventLog",
 ]
 
 [profile.release]

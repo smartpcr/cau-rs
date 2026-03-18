@@ -53,6 +53,73 @@ pub fn load_config(path: &str, port_override: Option<u16>) -> AgentConfig {
     config
 }
 
+/// Auto-configure firewall rule for the agent port at startup.
+/// Ensures the RPC port is open for inbound TCP connections.
+fn auto_configure_firewall(port: u16) {
+    #[cfg(windows)]
+    {
+        let rule_name = "WinRPC Agent";
+        let check = std::process::Command::new("netsh")
+            .args([
+                "advfirewall", "firewall", "show", "rule",
+                &format!("name={}", rule_name),
+            ])
+            .output();
+
+        let needs_create = match check {
+            Ok(output) => {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                // Rule doesn't exist or port doesn't match
+                !stdout.contains(&format!("{}", port))
+            }
+            Err(_) => true,
+        };
+
+        if needs_create {
+            // Delete old rule if it exists (port may have changed)
+            let _ = std::process::Command::new("netsh")
+                .args([
+                    "advfirewall", "firewall", "delete", "rule",
+                    &format!("name={}", rule_name),
+                ])
+                .output();
+
+            let result = std::process::Command::new("netsh")
+                .args([
+                    "advfirewall", "firewall", "add", "rule",
+                    &format!("name={}", rule_name),
+                    "dir=in",
+                    "action=allow",
+                    "protocol=tcp",
+                    &format!("localport={}", port),
+                    &format!("description=Inbound rule for win-rpc agent on port {}", port),
+                    "enable=yes",
+                ])
+                .output();
+
+            match result {
+                Ok(output) if output.status.success() => {
+                    tracing::info!(port, "Firewall rule created for agent port");
+                }
+                Ok(output) => {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    tracing::warn!(port, error = %stderr.trim(), "Failed to create firewall rule (non-admin?)");
+                }
+                Err(e) => {
+                    tracing::warn!(port, error = %e, "Failed to run netsh for firewall setup");
+                }
+            }
+        } else {
+            tracing::debug!(port, "Firewall rule already configured");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = port;
+        tracing::debug!("Firewall auto-configuration is Windows-only");
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
@@ -70,6 +137,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing_subscriber::fmt::init();
 
         let config = load_config(&cli.config, cli.port);
+
+        // Auto-configure firewall rule for the agent port.
+        auto_configure_firewall(config.port);
+
         let registry = FunctionRegistry::new();
         builtin_handlers::register_builtins(&registry).await;
         handlers::register_all_handlers(&registry).await;

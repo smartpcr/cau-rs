@@ -30,7 +30,7 @@ companion gRPC agent for remote node operations.
 ├───────────────┬───────────────────────────────────────────┤
 │  ClusAPI FFI  │         win-rpc gRPC client               │
 │  (windows-rs) │         (tonic + connection pool)         │
-└───────┬───────┴────────────────┬─────────────────────────┘
+└───────┬───────┴────────────────┬──────────────────────────┘
         │                        │ gRPC (port 50051)
         ▼                        ▼
    clusapi.dll          ┌──────────────────────────┐
@@ -223,6 +223,7 @@ FLEET PHASE:
 | `--pause` | false | Signal a running orchestrator to pause |
 | `--maintenance-window-end HH:MM` | none | Auto-pause after this time |
 | `--force-unlock` | false | Force-remove a stale run lock |
+| `--force-recovery` | false | Resume paused nodes, clear lock, archive state |
 
 ### Script Hooks
 
@@ -246,7 +247,16 @@ FLEET PHASE:
 | `--report FILE` | none | Write JSON report to file |
 | `--event-log FILE` | none | Write structured JSON-line events |
 | `--progress-port N` | 0 (disabled) | Expose progress API on localhost |
+| `--no-etw` | false | Disable Windows Event Log emission |
 | `--wua-query STR` | `IsInstalled=0 AND Type='Software'` | WUA search filter |
+
+### Cluster Role & Firewall
+
+| Flag | Default | Description |
+|---|---|---|
+| `--create-cau-role` | false | Create CAU cluster resource for HA coordination |
+| `--remove-cau-role` | false | Remove existing CAU cluster resource |
+| `--configure-firewall` | false | Auto-configure firewall rules on all nodes |
 
 ## Progress API
 
@@ -308,12 +318,81 @@ The `--event-log` flag writes one JSON object per line (JSON-lines format):
 {"timestamp":"2025-01-15T10:00:05Z","run_id":"cau-abc123","level":"info","category":"node.drain_started","node":"NODE1","message":"Draining NODE1","data":{}}
 ```
 
-Event categories: `run.started`, `run.completed`, `run.paused`, `batch.started`,
-`batch.completed`, `node.drain_started`, `node.drain_completed`,
-`node.install_started`, `node.install_completed`, `node.reboot_started`,
-`node.reboot_completed`, `node.resume_started`, `node.resume_completed`,
-`node.stage_changed`, `storage.check`, `preflight.reachability`,
-`canary.bake_started`, `canary.bake_completed`, `error`
+Event categories: `run.started`, `run.completed`, `run.paused`, `run.force_recovery`,
+`run.role_moved`, `batch.started`, `batch.completed`, `node.drain_started`,
+`node.drain_completed`, `node.install_started`, `node.install_completed`,
+`node.reboot_started`, `node.reboot_completed`, `node.resume_started`,
+`node.resume_completed`, `node.stage_changed`, `storage.check`,
+`preflight.reachability`, `canary.bake_started`, `canary.bake_completed`, `error`
+
+Events are also written to the Windows Event Log (Event Source: `ClusterAwareUpdater`,
+Event IDs: 1001/1002/1003) unless `--no-etw` is specified.
+
+## Authentication & Security
+
+The win-rpc agent uses **gRPC over HTTP/2** with optional **mTLS** for transport security:
+
+### Recommended Setup (mTLS)
+
+1. Generate a CA certificate (or use your domain CA)
+2. Issue server certs for each cluster node
+3. Issue a client cert for the orchestrator
+4. Configure `agent.toml` on each node:
+   ```toml
+   [tls]
+   cert_path = "C:\\certs\\server.pem"
+   key_path = "C:\\certs\\server-key.pem"
+   ca_cert_path = "C:\\certs\\ca.pem"
+   require_client_cert = true
+   ```
+
+### Service Account
+
+The win-rpc agent should run as a domain service account with:
+- Local administrator privileges on each cluster node
+- Read access to WSUS/Microsoft Update
+- Cluster operator permissions (for storage queries)
+
+Install as a service: `win-rpc-agent.exe --install`
+(The agent auto-configures a firewall rule for port 50051 on startup.)
+
+### ACL Rules
+
+Function-level access control is configured via `agent.toml`:
+```toml
+[acl]
+enabled = true
+
+[[acl.rules]]
+principal = "DOMAIN\\ClusterAdmins"
+functions = ["*"]
+allow = true
+```
+
+## CAU Cluster Role
+
+For high-availability coordination, create a CAU cluster resource:
+
+```powershell
+cluster-aware-updater.exe MYCLUSTER --create-cau-role
+```
+
+This creates a `ClusterAwareUpdating` group ensuring only one node runs updates.
+The orchestrator checks role ownership at startup and between batches.
+
+Remove the role: `cluster-aware-updater.exe MYCLUSTER --remove-cau-role`
+
+## Recovery
+
+If a run crashes or gets stuck:
+
+```powershell
+# Resume paused nodes, clear locks, archive state
+cluster-aware-updater.exe MYCLUSTER --force-recovery
+
+# Or just clear the lock
+cluster-aware-updater.exe MYCLUSTER --force-unlock
+```
 
 ## Time Savings vs Built-in CAU
 

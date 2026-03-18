@@ -23,10 +23,12 @@
 
 mod cli;
 mod clusapi;
+mod cau_role;
 mod cluster;
 mod cluster_state;
 mod error;
 mod error_classifier;
+mod etw;
 mod events;
 mod lock;
 mod os_upgrade;
@@ -45,6 +47,7 @@ use clap::Parser;
 use log::info;
 use std::sync::{Arc, Mutex};
 
+use cau_role::CauRole;
 use cli::Cli;
 use events::{BroadcastEventSink, EventBus, JsonFileEventSink};
 use lock::RunLock;
@@ -69,6 +72,30 @@ fn main() -> Result<()> {
     if cli.pause {
         let state_dir = std::path::Path::new(&cli.state_dir);
         state::RunState::request_pause(state_dir, &cli.cluster)?;
+        return Ok(());
+    }
+
+    // Handle --force-recovery: resume paused nodes, clear lock, archive state.
+    if cli.force_recovery {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let rpc = BlockingRpcClient::new(runtime.handle().clone(), cli.rpc_port)?;
+        let run_id = format!("cau-recovery-{:x}", chrono::Utc::now().timestamp_millis());
+        let events = Arc::new(EventBus::new(&run_id));
+        let shared_state: SharedRunState = Arc::new(Mutex::new(None));
+        let orchestrator = CauOrchestrator::new(cli, rpc, events, shared_state);
+        orchestrator.force_recovery()?;
+        return Ok(());
+    }
+
+    // Handle --create-cau-role / --remove-cau-role
+    if cli.create_cau_role {
+        let role = CauRole::new(&cli.cluster);
+        role.create()?;
+        return Ok(());
+    }
+    if cli.remove_cau_role {
+        let role = CauRole::new(&cli.cluster);
+        role.remove()?;
         return Ok(());
     }
 
@@ -98,6 +125,17 @@ fn main() -> Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
     let rpc = BlockingRpcClient::new(runtime.handle().clone(), cli.rpc_port)?;
 
+    // Check CAU role ownership if the role exists.
+    let role = CauRole::new(&cli.cluster);
+    if !role.is_local()? {
+        let owner = role.get_owner()?.unwrap_or_else(|| "unknown".to_string());
+        anyhow::bail!(
+            "CAU cluster role is owned by '{}', not this node. \
+             Either run from '{}' or move the role with Move-ClusterGroup.",
+            owner, owner,
+        );
+    }
+
     // Set up structured event logging.
     let run_id = format!("cau-{:x}", chrono::Utc::now().timestamp_millis());
     let mut event_bus = EventBus::new(&run_id);
@@ -106,6 +144,14 @@ fn main() -> Result<()> {
             .map_err(|e| anyhow::anyhow!("Failed to open event log '{}': {}", path, e))?;
         event_bus.add_sink(Box::new(sink));
         info!("[Events] Structured event log: {}", path);
+    }
+
+    // Set up Windows Event Log (ETW) sink.
+    if !cli.no_etw {
+        if let Some(sink) = etw::EtwEventSink::new() {
+            event_bus.add_sink(Box::new(sink));
+            info!("[Events] Windows Event Log sink enabled");
+        }
     }
 
     // Set up shared run state and progress server.

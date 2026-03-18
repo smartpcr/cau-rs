@@ -64,6 +64,10 @@ mod platform {
         let rt = tokio::runtime::Runtime::new()?;
         rt.block_on(async {
             let config = crate::load_config("agent.toml", None);
+
+            // Auto-configure firewall rule for the agent port.
+            crate::auto_configure_firewall(config.port);
+
             let registry = win_rpc_shared::FunctionRegistry::new();
             crate::builtin_handlers::register_builtins(&registry).await;
 
